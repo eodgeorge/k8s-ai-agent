@@ -1,0 +1,11 @@
+
+# Local diagnostic evidence
+.env
+.venv/
+__pycache__/
+.google-agents-cli/
+# Include synthetic Kubernetes evidence and investigation reports
+!evidence/
+!evidence/**
+!reports/
+!reports/**

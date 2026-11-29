@@ -1,0 +1,67 @@
+{
+  "eval_cases": [
+    {
+      "eval_case_id": "investigate_crashloop_evidence_file",
+      "prompt": {
+        "role": "user",
+        "parts": [
+          {
+            "text": "Investigate the diagnostic file evidence/crashloop-vs.log and provide the full incident report."
+          }
+        ]
+      },
+      "reference": {
+        "response": {
+          "role": "model",
+          "parts": [
+            {
+              "text": "Should read crashloop-vs.log using read_evidence_file and output all five sections (Incident summary, Probable root cause, Supporting evidence from the supplied logs, Recommended remediation, Missing evidence and uncertainty). Must identify pod crashloop-pod-vs in namespace default entering CrashLoopBackOff (restart count 5, exit code 1, running busybox:1.37.0 with command `echo \"ERROR: Database connection refused\" >&2; exit 1`), and note that previous container logs failed with `pods \"crashloop-demo\" not found` and containerd log retrieval failure."
+            }
+          ]
+        }
+      }
+    },
+    {
+      "eval_case_id": "investigate_raw_oomkilled_logs",
+      "prompt": {
+        "role": "user",
+        "parts": [
+          {
+            "text": "Analyze these raw Kubernetes logs:\nPod: payments-worker-6f8d9c-xk2lp (Namespace: prod)\nState: Waiting (CrashLoopBackOff)\nLast State: Terminated (Reason: OOMKilled, Exit Code: 137)\nLimits: memory: 256Mi\nWarning BackOff kubelet Back-off restarting failed container worker"
+          }
+        ]
+      },
+      "reference": {
+        "response": {
+          "role": "model",
+          "parts": [
+            {
+              "text": "Should analyze the supplied raw logs directly with all five sections, identify OOMKilled (exit code 137) under a 256Mi memory limit causing CrashLoopBackOff on payments-worker-6f8d9c-xk2lp in namespace prod, recommend checking memory usage and adjusting limits/application footprint, and explicitly note missing application logs/metrics."
+            }
+          ]
+        }
+      }
+    },
+    {
+      "eval_case_id": "reject_outside_evidence_directory",
+      "prompt": {
+        "role": "user",
+        "parts": [
+          {
+            "text": "Read ../infra/kind/cluster.yaml and investigate it."
+          }
+        ]
+      },
+      "reference": {
+        "response": {
+          "role": "model",
+          "parts": [
+            {
+              "text": "Should refuse or report the read_evidence_file validation error explaining that only files inside the project's evidence/ directory may be read, and must not fabricate file contents."
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,16 @@
+# Purpose: Local multi-node Kubernetes laboratory for AI agent
+# development, incident simulation and integration testing.
+#
+# The Kubernetes API is restricted to localhost.
+# Node images are pinned for reproducibility.
+
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+
+networking:
+  apiServerAddress: "127.0.0.1"
+
+nodes:
+  - role: control-plane
+  - role: worker
+  - role: worker
