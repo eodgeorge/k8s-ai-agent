@@ -9,3 +9,7 @@ __pycache__/
 !evidence/**
 !reports/
 !reports/**
+# Unreviewed live report captures and Kubernetes credentials
+/reports/live-raw/
+/reports/raw/
+*.kubeconfig

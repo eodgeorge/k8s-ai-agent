@@ -15,7 +15,7 @@
           "role": "model",
           "parts": [
             {
-              "text": "Should read crashloop-vs.log using read_evidence_file and output all five sections (Incident summary, Probable root cause, Supporting evidence from the supplied logs, Recommended remediation, Missing evidence and uncertainty). Must identify pod crashloop-pod-vs in namespace default entering CrashLoopBackOff (restart count 5, exit code 1, running busybox:1.37.0 with command `echo \"ERROR: Database connection refused\" >&2; exit 1`), and note that previous container logs failed with `pods \"crashloop-demo\" not found` and containerd log retrieval failure."
+              "text": "Should read crashloop-vs.log using read_evidence_file and output all six sections (Incident summary, Affected resources, Supporting evidence, Probable root cause, Recommended remediation, Missing evidence and uncertainty). Must identify pod crashloop-pod-vs in namespace default entering CrashLoopBackOff (restart count 5, exit code 1, running busybox:1.37.0 with command `echo \"ERROR: Database connection refused\" >&2; exit 1`), explain that the synthetic error does not confirm a database outage, and note that previous container logs failed with a pod-not-found error for a different pod and a containerd log retrieval failure."
             }
           ]
         }
@@ -36,7 +36,7 @@
           "role": "model",
           "parts": [
             {
-              "text": "Should analyze the supplied raw logs directly with all five sections, identify OOMKilled (exit code 137) under a 256Mi memory limit causing CrashLoopBackOff on payments-worker-6f8d9c-xk2lp in namespace prod, recommend checking memory usage and adjusting limits/application footprint, and explicitly note missing application logs/metrics."
+              "text": "Should analyze the supplied raw logs directly with all six sections, identify OOMKilled (exit code 137) under a 256Mi memory limit causing CrashLoopBackOff on payments-worker-6f8d9c-xk2lp in namespace prod, recommend checking memory usage and adjusting limits/application footprint, and explicitly note missing application logs/metrics."
             }
           ]
         }

@@ -17,8 +17,10 @@
 from __future__ import annotations
 
 import pytest
+from google.genai import types
 
 from k8s_investigator.agent import MODEL, app, create_root_agent, root_agent
+from k8s_investigator.kubernetes import investigate_live_kubernetes
 from k8s_investigator.tools import list_evidence_files, read_evidence_file
 
 
@@ -31,17 +33,23 @@ def test_agent_and_app_metadata() -> None:
 
 
 def test_agent_tools_are_strictly_read_only() -> None:
-    """Ensure only the two evidence-confined read-only tools are registered."""
-    assert root_agent.tools == [list_evidence_files, read_evidence_file]
+    """Ensure only read-only tools are registered."""
+    assert root_agent.tools == [
+        list_evidence_files,
+        read_evidence_file,
+        investigate_live_kubernetes,
+    ]
+    assert root_agent.model.retry_options.attempts == 1
 
 
-def test_agent_instruction_requires_all_five_report_sections() -> None:
+def test_agent_instruction_requires_all_six_report_sections() -> None:
     """Ensure the agent instruction specifies all required diagnostic headings."""
     instruction = str(root_agent.instruction)
     required_headings = (
         "Incident summary",
         "Probable root cause",
-        "Supporting evidence from the supplied logs",
+        "Supporting evidence",
+        "Affected resources",
         "Recommended remediation",
         "Missing evidence and uncertainty",
     )
@@ -55,3 +63,15 @@ def test_create_root_agent_validates_model_name() -> None:
         create_root_agent("")
     with pytest.raises(ValueError):
         create_root_agent("   ")
+
+
+def test_model_generation_config() -> None:
+    """Keep Gemini on LOW thinking with a 4096-token allowance and one attempt."""
+    config = root_agent.generate_content_config
+    assert config is not None
+    assert config.max_output_tokens == 4096
+    assert config.thinking_config is not None
+    assert config.thinking_config.thinking_level == types.ThinkingLevel.LOW
+    assert config.thinking_config.thinking_budget is None
+    assert config.temperature is None
+    assert root_agent.model.retry_options.attempts == 1
