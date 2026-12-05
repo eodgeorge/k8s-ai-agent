@@ -1,0 +1,46 @@
+{
+  "http_status": 200,
+  "model": "gemini-3.8-flash",
+  "limits": {
+    "model_calls": 4,
+    "model_input_bytes": 65536,
+    "max_output_tokens": 4096,
+    "thinking_level": "LOW",
+    "attempts_per_request": 1
+  },
+  "model_call_count": 2,
+  "tools_invoked": [
+    "investigate_live_kubernetes"
+  ],
+  "token_counts": {
+    "prompt": 4394,
+    "visible_output": 1827,
+    "thinking": 1174,
+    "total": 7395
+  },
+  "model_calls": [
+    {
+      "finish_reason": "STOP",
+      "token_counts": {
+        "prompt": 745,
+        "visible_output": 13,
+        "thinking": 87,
+        "total": 845
+      }
+    },
+    {
+      "finish_reason": "STOP",
+      "token_counts": {
+        "prompt": 3649,
+        "visible_output": 1814,
+        "thinking": 1087,
+        "total": 6550
+      }
+    }
+  ],
+  "completion_reason": "STOP",
+  "live_attempted": true,
+  "live_collected": true,
+  "report_complete": true,
+  "failure_reason": null
+}

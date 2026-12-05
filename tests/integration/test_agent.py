@@ -16,7 +16,6 @@
 
 from __future__ import annotations
 
-from dotenv import load_dotenv
 from google.adk.agents.run_config import RunConfig, StreamingMode
 from google.adk.runners import Runner
 from google.adk.sessions import InMemorySessionService
@@ -24,10 +23,8 @@ from google.genai import types
 
 from k8s_investigator.agent import root_agent
 
-load_dotenv()
 
-
-def test_agent_stream() -> None:
+def test_agent_stream(model_script) -> None:
     """Verify the agent streams a diagnostic response for raw Kubernetes logs."""
     session_service = InMemorySessionService()
 
@@ -67,3 +64,4 @@ def test_agent_stream() -> None:
             has_text_content = True
             break
     assert has_text_content, "Expected at least one message with text content"
+    assert len(model_script["calls"]) == 1

@@ -14,133 +14,76 @@
 
 import asyncio
 import json
-import logging
-import os
-import subprocess
-import sys
-import threading
-import time
 import uuid
-from collections.abc import Iterator
-from typing import Any
+from collections.abc import AsyncIterator
 
 import httpx
 import pytest
-import requests
+import pytest_asyncio
 from a2a.client import ClientConfig, create_client
-from a2a.types import (
-    Message,
-    Part,
-    Role,
-    SendMessageRequest,
-    StreamResponse,
-    TaskState,
-)
-from requests.exceptions import RequestException
+from a2a.types import Message, Part, Role, SendMessageRequest, StreamResponse, TaskState
+from google.adk.models import LlmResponse
+from google.genai import types
 
-# Configure logging
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger(__name__)
+from k8s_investigator import fast_api_app, kubernetes
 
-BASE_URL = "http://127.0.0.1:8000"
-RUN_SSE_URL = BASE_URL + "/run_sse"
+pytestmark = pytest.mark.asyncio(loop_scope="module")
+
+COMPLETE_REPORT = """## Incident summary
+Workload symptoms observed.
+## Affected resources
+default/example
+## Supporting evidence
+The collected status shows a restart.
+## Probable root cause
+The cause remains uncertain.
+## Recommended remediation
+Check the startup configuration.
+## Missing evidence and uncertainty
+Application traffic was not verified."""
+
+
+def _response(*parts, partial=False, finish=None, usage=None):
+    """Build a model response with the same metadata fields as the Gemini transport."""
+    return LlmResponse(
+        content=types.Content(role="model", parts=list(parts)),
+        partial=partial,
+        finish_reason=finish,
+        usage_metadata=types.GenerateContentResponseUsageMetadata(**usage)
+        if usage
+        else None,
+    )
+
+
+BASE_URL = "http://testserver"
 A2A_RPC_URL = BASE_URL + "/a2a/k8s_investigator/"
 AGENT_CARD_URL = A2A_RPC_URL + ".well-known/agent-card.json"
 
-HEADERS = {"Content-Type": "application/json"}
-# Streaming runs make several model calls (and tool calls such as web search);
-# the read timeout must cover the longest gap between streamed events.
-STREAM_TIMEOUT = 120
+
+@pytest_asyncio.fixture(scope="module", loop_scope="module")
+async def server_fixture() -> AsyncIterator[httpx.AsyncClient]:
+    """Exercise the real ASGI routes and lifespan without binding a network port."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("APP_URL", BASE_URL)
+        app = fast_api_app.app
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url=BASE_URL,
+            ) as client,
+        ):
+            yield client
 
 
-def log_output(pipe: Any, log_func: Any) -> None:
-    """Log the output from the given pipe."""
-    for line in iter(pipe.readline, ""):
-        log_func(line.strip())
-
-
-def start_server() -> subprocess.Popen[str]:
-    """Start the FastAPI server using subprocess and log its output."""
-    command = [
-        sys.executable,
-        "-m",
-        "uvicorn",
-        "k8s_investigator.fast_api_app:app",
-        "--host",
-        "0.0.0.0",
-        "--port",
-        "8000",
-    ]
-    env = os.environ.copy()
-    env["INTEGRATION_TEST"] = "TRUE"
-    # Advertise a loopback URL so the A2A client can reach the card's transport.
-    env["APP_URL"] = BASE_URL
-    process = subprocess.Popen(
-        command,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        bufsize=1,
-        env=env,
-    )
-
-    # Start threads to log stdout and stderr in real-time
-    threading.Thread(
-        target=log_output, args=(process.stdout, logger.info), daemon=True
-    ).start()
-    threading.Thread(
-        target=log_output, args=(process.stderr, logger.error), daemon=True
-    ).start()
-
-    return process
-
-
-def wait_for_server(timeout: int = 90, interval: int = 1) -> bool:
-    """Wait for the server to be ready (agent card requires the lifespan to run)."""
-    start_time = time.time()
-    while time.time() - start_time < timeout:
-        try:
-            response = requests.get(AGENT_CARD_URL, timeout=10)
-            if response.status_code == 200:
-                logger.info("Server is ready")
-                return True
-        except RequestException:
-            pass
-        time.sleep(interval)
-    logger.error(f"Server did not become ready within {timeout} seconds")
-    return False
-
-
-@pytest.fixture(scope="session")
-def server_fixture(request: Any) -> Iterator[subprocess.Popen[str]]:
-    """Pytest fixture to start and stop the server for testing."""
-    logger.info("Starting server process")
-    server_process = start_server()
-    if not wait_for_server():
-        pytest.fail("Server failed to start")
-    logger.info("Server process started")
-
-    def stop_server() -> None:
-        logger.info("Stopping server process")
-        server_process.terminate()
-        server_process.wait()
-        logger.info("Server process stopped")
-
-    request.addfinalizer(stop_server)
-    yield server_process
-
-
-def test_adk_run_sse(server_fixture: subprocess.Popen[str]) -> None:
+async def test_adk_run_sse(server_fixture: httpx.AsyncClient) -> None:
     """Test the native ADK route (/run_sse) end to end."""
-    logger.info("Starting ADK /run_sse test")
     user_id = f"user_{uuid.uuid4()}"
     session_data = {"state": {"preferred_language": "English", "visit_count": 1}}
 
-    session_response = requests.post(
+    session_response = await server_fixture.post(
         f"{BASE_URL}/apps/k8s_investigator/users/{user_id}/sessions",
-        headers=HEADERS,
         json=session_data,
-        timeout=60,
     )
     assert session_response.status_code == 200
     session_id = session_response.json()["id"]
@@ -152,15 +95,13 @@ def test_adk_run_sse(server_fixture: subprocess.Popen[str]) -> None:
         "new_message": {"role": "user", "parts": [{"text": "Hi!"}]},
         "streaming": True,
     }
-    response = requests.post(
-        RUN_SSE_URL, headers=HEADERS, json=data, stream=True, timeout=STREAM_TIMEOUT
-    )
+    response = await server_fixture.post("/run_sse", json=data)
     assert response.status_code == 200
 
     events = []
     for line in response.iter_lines():
         if line:
-            line_str = line.decode("utf-8")
+            line_str = line
             if line_str.startswith("data: "):
                 events.append(json.loads(line_str[6:]))
 
@@ -174,14 +115,15 @@ def test_adk_run_sse(server_fixture: subprocess.Popen[str]) -> None:
     assert has_text_content, "Expected at least one event with text content"
 
 
-def test_a2a_chat_stream(server_fixture: subprocess.Popen[str]) -> None:
+async def test_a2a_chat_stream(server_fixture: httpx.AsyncClient) -> None:
     """Test the A2A route using the JSON-RPC streaming protocol."""
-    logger.info("Starting A2A chat stream test")
 
     async def _stream() -> list[StreamResponse]:
         config = ClientConfig(
             streaming=True,
-            httpx_client=httpx.AsyncClient(timeout=STREAM_TIMEOUT),
+            httpx_client=httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=fast_api_app.app)
+            ),
         )
         client = await create_client(A2A_RPC_URL.rstrip("/"), config)
         message = Message(
@@ -194,7 +136,7 @@ def test_a2a_chat_stream(server_fixture: subprocess.Popen[str]) -> None:
             async for chunk in client.send_message(SendMessageRequest(message=message))
         ]
 
-    responses = asyncio.run(_stream())
+    responses = await asyncio.wait_for(_stream(), timeout=15)
     assert responses, "No responses received from stream"
 
     def _is_completed(chunk: StreamResponse) -> bool:
@@ -209,10 +151,10 @@ def test_a2a_chat_stream(server_fixture: subprocess.Popen[str]) -> None:
     )
 
 
-def test_agent_card(server_fixture: subprocess.Popen[str]) -> None:
+async def test_agent_card(server_fixture: httpx.AsyncClient) -> None:
     """Test that the A2A agent card is served at the well-known URI."""
     for _ in range(3):
-        response = requests.get(AGENT_CARD_URL, timeout=10)
+        response = await server_fixture.get(AGENT_CARD_URL)
         assert response.status_code == 200, (
             f"A2A endpoint returned {response.status_code}"
         )
@@ -239,3 +181,463 @@ def test_agent_card(server_fixture: subprocess.Popen[str]) -> None:
         assert len(v03_interfaces) == 1, (
             f"Expected exactly one v0.3 interface, found {len(v03_interfaces)}"
         )
+
+
+async def test_live_investigation(server_fixture, model_script, monkeypatch):
+    """A bare request selects the live tool and returns only the final report."""
+    pod = {
+        "metadata": {
+            "name": "crashloop-pod-vs",
+            "namespace": "default",
+            "uid": "01234567-0123-0123-0123-0123456789ab",
+        },
+        "status": {
+            "phase": "Running",
+            "containerStatuses": [
+                {
+                    "name": "app",
+                    "restartCount": 5,
+                    "ready": False,
+                    "state": {"waiting": {"reason": "CrashLoopBackOff"}},
+                    "lastState": {"terminated": {"exitCode": 1, "reason": "Error"}},
+                }
+            ],
+        },
+    }
+
+    def owner(kind, name, uid):
+        return {
+            "kind": kind,
+            "apiVersion": "apps/v1",
+            "name": name,
+            "uid": uid,
+            "controller": True,
+        }
+
+    def resource(kind, name, uid, revision, image, parent=None, args=None, ready=0):
+        item = {
+            "apiVersion": "apps/v1",
+            "kind": kind,
+            "metadata": {
+                "namespace": "default",
+                "name": name,
+                "uid": uid,
+                "creationTimestamp": "2026-12-05T10:00:00Z",
+                "annotations": {
+                    kubernetes.REVISION: str(revision),
+                    "arbitrary": "hidden-annotation",
+                },
+            },
+            "spec": {
+                "template": {
+                    "spec": {
+                        "containers": [
+                            {
+                                "name": "nginx",
+                                "image": image,
+                                "args": args or [],
+                            }
+                        ]
+                    }
+                }
+            },
+            "status": {
+                "replicas": 1,
+                "readyReplicas": ready,
+                "availableReplicas": ready,
+            },
+        }
+        if parent:
+            item["metadata"]["ownerReferences"] = [parent]
+        return item
+
+    deployment_owner = owner("Deployment", "ai-proj-nginx-rollout", "a" * 36)
+    rs_owner = owner("ReplicaSet", "nginx-new", "b" * 36)
+    bad = resource(
+        "ReplicaSet",
+        "nginx-new",
+        "b" * 36,
+        2,
+        "nginx:1.28.1-alpine",
+        deployment_owner,
+        ["-c", "hidden-startup-value"],
+    )
+    old = resource(
+        "ReplicaSet",
+        "nginx-old",
+        "c" * 36,
+        1,
+        "nginx:1.28.0-alpine",
+        deployment_owner,
+        ready=1,
+    )
+    foreign = resource(
+        "ReplicaSet",
+        "nginx-foreign",
+        "d" * 36,
+        3,
+        "nginx:foreign",
+        owner("Deployment", "ai-proj-nginx-rollout", "e" * 36),
+    )
+    deployment = resource(
+        "Deployment",
+        "ai-proj-nginx-rollout",
+        "a" * 36,
+        2,
+        "nginx:1.28.1-alpine",
+        args=["-c", "hidden-startup-value"],
+        ready=1,
+    )
+    deployment["status"]["conditions"] = [
+        {"type": "Progressing", "status": "False", "reason": "ProgressDeadlineExceeded"}
+    ]
+    managed = {
+        **pod,
+        "metadata": {
+            **pod["metadata"],
+            "name": "nginx-new-pod",
+            "uid": "f" * 36,
+            "ownerReferences": [rs_owner],
+        },
+    }
+    commands = []
+
+    def run(self, *args, limit):
+        commands.append(args)
+        if args[:2] == ("auth", "whoami"):
+            return json.dumps(
+                {"status": {"userInfo": {"username": kubernetes.IDENTITY}}}
+            )
+        if args[:2] == ("get", "pods"):
+            return json.dumps(
+                {
+                    "items": [
+                        pod,
+                        managed,
+                        {**pod, "metadata": {**pod["metadata"], "name": "zzz-other"}},
+                    ]
+                }
+            )
+        if args[:2] == ("get", "pod"):
+            return json.dumps(managed if args[2] == "nginx-new-pod" else pod)
+        if args[:2] == ("get", "replicasets.apps"):
+            return json.dumps(
+                bad
+                if len(args) > 2 and args[2] == "nginx-new"
+                else {"items": [bad, old, foreign]}
+            )
+        if args[:2] == ("get", "deployments.apps"):
+            return json.dumps(deployment)
+        if args[:2] == ("get", "events"):
+            return json.dumps(
+                {"items": [{"reason": "BackOff", "message": "Restart back-off"}]}
+            )
+        assert args[0] == "logs"
+        if args[1] == "nginx-new-pod":
+            return "nginx: [emerg] open() /etc/nginx/ai-proj-nginx-rollout-missing.conf failed\n"
+        return "ERROR: Database connection refused\npassword=fixture-value\n"
+
+    monkeypatch.setattr(kubernetes, "_restricted_config", lambda: b"mock")
+    monkeypatch.setattr(
+        kubernetes.shutil, "which", lambda *args, **kwargs: "/usr/bin/kubectl"
+    )
+    monkeypatch.setattr(kubernetes.Kubernetes, "_run", run)
+    monkeypatch.setenv("K8S_AGENT_MAX_MODEL_CALLS", "2")
+    report = """## Incident summary
+The standalone workload and the new NGINX rollout pod enter crash loops.
+## Affected resources
+default/crashloop-pod-vs and Deployment default/ai-proj-nginx-rollout.
+## Supporting evidence
+Five restarts, exit code 1 and BackOff. The NGINX image moved from 1.28.0 to 1.28.1 and args changed. The old ReplicaSet is still ready.
+## Probable root cause
+Standalone logs show a database connection symptom. NGINX logs identify a missing startup configuration file.
+## Recommended remediation
+Check the application's database endpoint and configuration.
+## Missing evidence and uncertainty
+Database availability remains unverified."""
+    usage = {
+        "prompt_token_count": 200,
+        "candidates_token_count": 70,
+        "thoughts_token_count": 25,
+        "total_token_count": 295,
+    }
+    midpoint = len(report) // 2
+    model_script["responses"] = [
+        _response(
+            types.Part.from_function_call(name="investigate_live_kubernetes", args={}),
+            finish=types.FinishReason.STOP,
+            usage={
+                "prompt_token_count": 100,
+                "candidates_token_count": 10,
+                "thoughts_token_count": 5,
+                "total_token_count": 115,
+            },
+        ),
+        (
+            _response(
+                types.Part(text="private chain of thought", thought=True), partial=True
+            ),
+            _response(types.Part(text=report[:midpoint]), partial=True, usage=usage),
+            _response(types.Part(text=report[midpoint:]), partial=True, usage=usage),
+            _response(
+                types.Part(text=report), finish=types.FinishReason.STOP, usage=usage
+            ),
+            _response(finish=types.FinishReason.STOP, usage=usage),
+        ),
+    ]
+    result = await server_fixture.post(
+        "/investigate", json={"request": "Investigate unhealthy workloads"}
+    )
+    assert result.status_code == 200, result.text
+    body = result.json()
+    assert body["report"] == report
+    assert body["live_collected"] is True
+    metadata = body["metadata"]
+    assert metadata["model_call_count"] == 2
+    assert metadata["tools_invoked"] == ["investigate_live_kubernetes"]
+    assert metadata["token_counts"] == {
+        "prompt": 300,
+        "visible_output": 80,
+        "thinking": 30,
+        "total": 410,
+    }
+    assert metadata["model_calls"][1]["token_counts"]["total"] == 295
+    assert metadata["completion_reason"] == "STOP"
+    assert metadata["report_complete"] is True
+    assert "private chain of thought" not in result.text
+    assert len(model_script["calls"]) == 2
+    first, final = model_script["calls"]
+    declarations = [
+        item.name for tool in first.config.tools for item in tool.function_declarations
+    ]
+    assert "investigate_live_kubernetes" in declarations
+    assert final.config.tool_config.function_calling_config.mode == "NONE"
+    context = final.model_dump_json()
+    for field in (
+        "CrashLoopBackOff",
+        "Database connection refused",
+        "Restart back-off",
+        "previous_logs",
+    ):
+        assert field in context
+    for value in (
+        "fixture-value",
+        "hidden-annotation",
+        "hidden-startup-value",
+        "nginx-foreign",
+    ):
+        assert value not in context
+    evidence = next(
+        part.function_response.response
+        for content in final.contents
+        for part in content.parts
+        if part.function_response
+    )
+    assert evidence["pods_omitted"] == 1
+    standalone, deployment_pod = evidence["findings"]
+    assert standalone["ownership"]["kind"] == "standalone"
+    rollout = deployment_pod["ownership"]
+    assert rollout["kind"] == "deployment_managed"
+    assert rollout["desired_revision"] == rollout["affected_revision"] == 2
+    assert rollout["previous_available_revision"] == 1
+    assert rollout["retained_replica_sets"][1]["ready_replicas"] == 1
+    assert rollout["retained_replica_sets"][1]["created_at"] == "2026-12-05T10:00:00Z"
+    assert (
+        rollout["rollout_status"]["conditions"][0]["reason"]
+        == "ProgressDeadlineExceeded"
+    )
+    assert rollout["desired_vs_previous"]["changes"] == [
+        {
+            "container": "nginx",
+            "group": "containers",
+            "previous_image": "nginx:1.28.0-alpine",
+            "desired_image": "nginx:1.28.1-alpine",
+            "changed_fields": ["image", "args"],
+        }
+    ]
+    assert [args[:2] for args in commands] == [
+        ("auth", "whoami"),
+        ("get", "pods"),
+        ("get", "pod"),
+        ("get", "events"),
+        ("logs", "crashloop-pod-vs"),
+        ("logs", "crashloop-pod-vs"),
+        ("get", "pod"),
+        ("get", "replicasets.apps"),
+        ("get", "deployments.apps"),
+        ("get", "replicasets.apps"),
+        ("get", "events"),
+        ("logs", "nginx-new-pod"),
+        ("logs", "nginx-new-pod"),
+    ]
+    assert "--previous=true" in commands[-1]
+    assert "--previous=true" not in commands[-2]
+    assert fast_api_app.otel_to_cloud is False
+
+
+async def test_historical_investigation(server_fixture, model_script):
+    """The same endpoint and agent can still read historical evidence."""
+    model_script["responses"] = [
+        types.Part.from_function_call(
+            name="read_evidence_file", args={"filename": "crashloop-vs.log"}
+        ),
+        types.Part.from_text(text=COMPLETE_REPORT),
+    ]
+    result = await server_fixture.post(
+        "/investigate", json={"request": "Analyze evidence/crashloop-vs.log"}
+    )
+    assert result.status_code == 200
+    assert result.json()["report"] == COMPLETE_REPORT
+    assert result.json()["live_collected"] is False
+    assert result.json()["metadata"]["token_counts"]["total"] is None
+    assert "Database connection refused" in model_script["calls"][1].model_dump_json()
+
+
+async def test_budget_exhaustion(server_fixture, model_script, monkeypatch):
+    """A model ignoring tool disabling cannot trigger a fifth call or a live read."""
+    monkeypatch.delenv("K8S_AGENT_MAX_MODEL_CALLS", raising=False)
+    model_script["responses"] = [
+        types.Part.from_function_call(name="list_evidence_files", args={})
+        for _ in range(4)
+    ]
+    result = await server_fixture.post("/investigate", json={"request": "Investigate"})
+    assert result.status_code == 422, result.text
+    assert "one additional model call" in result.text
+    assert result.json()["metadata"]["model_call_count"] == 4
+    assert len(model_script["calls"]) == 4
+    assert (
+        model_script["calls"][-1].config.tool_config.function_calling_config.mode
+        == "NONE"
+    )
+
+
+async def test_model_failure_is_not_retried(server_fixture, model_script):
+    """A failed model request ends the turn with a generic, safe error."""
+    model_script["responses"] = [RuntimeError("private upstream details")]
+    result = await server_fixture.post("/investigate", json={"request": "Investigate"})
+    assert result.status_code == 502
+    assert "private upstream details" not in result.text
+    assert len(model_script["calls"]) == 1
+
+
+@pytest.mark.parametrize(
+    "finish,partial_only",
+    [
+        (types.FinishReason.MAX_TOKENS, False),
+        (types.FinishReason.STOP, False),
+        (None, True),
+    ],
+)
+async def test_incomplete_report_is_preserved(
+    server_fixture, model_script, finish, partial_only
+):
+    """Keep the original draft and finish reason on truncation or missing sections."""
+    text = "## Incident summary\nPartial report.\n## Affected resources\nAn example workload."
+    response = _response(
+        types.Part(text=text),
+        finish=finish,
+        partial=partial_only,
+        usage={"prompt_token_count": 20, "thoughts_token_count": 9},
+    )
+    model_script["responses"] = [response]
+    result = await server_fixture.post("/investigate", json={"request": "Investigate"})
+    assert result.status_code == 422, result.text
+    body = result.json()
+    assert body["report"] == text
+    assert body["metadata"]["report_complete"] is False
+    assert body["metadata"]["completion_reason"] == finish
+    assert body["metadata"]["model_call_count"] == len(model_script["calls"]) == 1
+    assert body["metadata"]["token_counts"] == {
+        "prompt": 20,
+        "visible_output": None,
+        "thinking": 9,
+        "total": None,
+    }
+    if finish == types.FinishReason.MAX_TOKENS:
+        assert "MAX_TOKENS" in body["metadata"]["failure_reason"]
+
+
+async def test_transport_error_preserves_streamed_report(server_fixture, model_script):
+    """A transport error does not discard visible text or issue another request."""
+    text = "## Incident summary\nOnly the first section was received."
+    model_script["responses"] = [
+        (
+            _response(types.Part(text=text), partial=True),
+            RuntimeError("upstream credential must stay private"),
+        )
+    ]
+    result = await server_fixture.post("/investigate", json={"request": "Investigate"})
+    assert result.status_code == 502, result.text
+    assert result.json()["report"] == text
+    assert result.json()["metadata"]["model_call_count"] == 1
+    assert result.json()["metadata"]["report_complete"] is False
+    assert "credential" not in result.text
+
+
+@pytest.mark.parametrize("execute_tool", [False, True])
+async def test_live_request_requires_valid_collection(
+    server_fixture, model_script, monkeypatch, execute_tool
+):
+    """A complete-looking report cannot substitute for live diagnostic evidence."""
+
+    def fail(self):
+        raise kubernetes.DiagnosticError("fixture collection failed")
+
+    monkeypatch.setattr(kubernetes, "_restricted_config", lambda: b"mock")
+    monkeypatch.setattr(
+        kubernetes.shutil, "which", lambda *args, **kwargs: "/usr/bin/kubectl"
+    )
+    monkeypatch.setattr(kubernetes.Kubernetes, "list_pods", fail)
+    monkeypatch.setattr(
+        kubernetes.Kubernetes,
+        "_json",
+        lambda self, *args: {
+            "status": {"userInfo": {"username": kubernetes.IDENTITY}},
+        },
+    )
+    model_script["responses"] = (
+        [types.Part.from_function_call(name="investigate_live_kubernetes", args={})]
+        if execute_tool
+        else []
+    ) + [types.Part(text=COMPLETE_REPORT)]
+    result = await server_fixture.post(
+        "/investigate", json={"request": "Investigate", "require_live": True}
+    )
+    assert result.status_code == 422, result.text
+    assert result.json()["report"] == COMPLETE_REPORT
+    metadata = result.json()["metadata"]
+    assert metadata["live_attempted"] is execute_tool
+    assert metadata["live_collected"] is False
+    assert metadata["report_complete"] is True
+    assert "valid collection" in metadata["failure_reason"]
+
+
+@pytest.mark.parametrize("finish", [types.FinishReason.MAX_TOKENS, None])
+async def test_unconfirmed_completion_with_all_headings_still_fails(
+    server_fixture, model_script, finish
+):
+    """Complete headings require a confirmed model finish."""
+    model_script["responses"] = [
+        _response(
+            types.Part(text=COMPLETE_REPORT), finish=types.FinishReason.MAX_TOKENS
+        ),
+    ]
+    result = await server_fixture.post("/investigate", json={"request": "Investigate"})
+    assert result.status_code == 422, result.text
+    assert result.json()["report"] == COMPLETE_REPORT
+    assert result.json()["metadata"]["report_complete"] is False
+
+
+async def test_collection_contract_accepts_no_unhealthy_pods_and_rejects_partial_envelopes():
+    """Check collector count invariants and reject count-only or errored responses."""
+    valid = {
+        "context": kubernetes.CONTEXT,
+        "namespace": kubernetes.NAMESPACE,
+        "unhealthy_count": 0,
+        "pods_omitted": 0,
+        "findings": [],
+    }
+    assert fast_api_app._live_result_ok(valid)
+    assert not fast_api_app._live_result_ok({"unhealthy_count": 0})
+    assert not fast_api_app._live_result_ok({**valid, "error": "fixture error"})
+    assert not fast_api_app._live_result_ok({**valid, "unhealthy_count": 1})

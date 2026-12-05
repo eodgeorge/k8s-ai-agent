@@ -1,0 +1,33 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ai-proj-nginx-rollout
+  namespace: default
+spec:
+  replicas: 1
+  revisionHistoryLimit: 2
+  progressDeadlineSeconds: 60
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app: ai-proj-nginx-rollout
+  template:
+    metadata:
+      labels:
+        app: ai-proj-nginx-rollout
+    spec:
+      containers:
+        - name: nginx
+          image: docker.io/library/nginx:1.28.1-alpine@sha256:52e3ada4d978443601f286cc2f9e7b95c82aa3ad5a78ce9c6b94ce00258e68cc
+          # NGINX exits after reporting that the specified configuration file is missing.
+          args: ["nginx", "-g", "daemon off;", "-c", "/etc/nginx/ai-proj-nginx-rollout-missing.conf"]
+          ports:
+            - containerPort: 80
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 80

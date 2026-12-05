@@ -24,6 +24,7 @@ from k8s_investigator.evidence import (
     list_evidence_entries,
     read_evidence_content,
 )
+from k8s_investigator.kubernetes import filter_text
 
 logger = logging.getLogger(__name__)
 
@@ -52,7 +53,8 @@ def list_evidence_files() -> dict[str, Any]:
         "status": "success",
         "evidence_directory": "evidence",
         "file_count": len(entries),
-        "files": [entry.to_dict() for entry in entries],
+        "files": [entry.to_dict() for entry in entries[:50]],
+        "truncated": len(entries) > 50,
     }
 
 
@@ -72,9 +74,9 @@ def read_evidence_file(filename: str) -> dict[str, Any]:
         ``"error"``), file metadata, truncation flags, and log ``content``.
     """
     try:
-        evidence = read_evidence_content(filename)
+        evidence = read_evidence_content(filename, max_bytes=12000, max_lines=250)
     except (EvidenceError, ValueError) as exc:
-        logger.warning("Rejected or failed evidence read for %r: %s", filename, exc)
+        logger.warning("Rejected or failed evidence read: %s", type(exc).__name__)
         return {
             "status": "error",
             "error_type": type(exc).__name__,
@@ -84,4 +86,5 @@ def read_evidence_file(filename: str) -> dict[str, Any]:
     return {
         "status": "success",
         **evidence.to_dict(),
+        "content": filter_text(evidence.content),
     }
