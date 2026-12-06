@@ -13,3 +13,6 @@ __pycache__/
 /reports/live-raw/
 /reports/raw/
 *.kubeconfig
+
+# Generated evaluation artifacts
+/artifacts/

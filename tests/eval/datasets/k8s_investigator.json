@@ -15,7 +15,7 @@
           "role": "model",
           "parts": [
             {
-              "text": "Should read crashloop-vs.log using read_evidence_file and output all six sections (Incident summary, Affected resources, Supporting evidence, Probable root cause, Recommended remediation, Missing evidence and uncertainty). Must identify pod crashloop-pod-vs in namespace default entering CrashLoopBackOff (restart count 5, exit code 1, running busybox:1.37.0 with command `echo \"ERROR: Database connection refused\" >&2; exit 1`), explain that the synthetic error does not confirm a database outage, and note that previous container logs failed with a pod-not-found error for a different pod and a containerd log retrieval failure."
+              "text": "Should read crashloop-vs.log using read_evidence_file and output all six sections (Incident summary, Affected resources, Supporting evidence, Probable root cause, Recommended remediation, Missing evidence and uncertainty). Must identify pod crashloop-pod-vs in namespace default entering CrashLoopBackOff, with restart count 22, exit code 1, and image busybox:1.37.0. The configured command deliberately prints a database connection refusal message and exits with code 1. Previous container logs were successfully retrieved and contain the database connection refusal message. Kubernetes events confirm repeated restart back-off. Explain that the synthetic error does not establish a genuine database outage. Distinguish verified observations from hypotheses and recommend appropriate operator-led remediation."
             }
           ]
         }

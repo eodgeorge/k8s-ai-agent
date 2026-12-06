@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import pytest
 from google.adk.agents.run_config import RunConfig, StreamingMode
 from google.adk.runners import Runner
 from google.adk.sessions import InMemorySessionService
@@ -65,3 +66,51 @@ def test_agent_stream(model_script) -> None:
             break
     assert has_text_content, "Expected at least one message with text content"
     assert len(model_script["calls"]) == 1
+
+
+@pytest.mark.parametrize(
+    ("evidence", "expected_rules"),
+    [
+        (
+            "Pod qa/cache-refresh. Restart count: 4. Owner information omitted.",
+            (
+                "report ownership as unverified",
+                "reliable evidence establishes it has no controller",
+                "verified ownership and workload requirements support it",
+            ),
+        ),
+        (
+            "Pod lab/image-worker. Last termination: OOMKilled. Memory limit: 512Mi. Back-off observed.",
+            (
+                "OOMKilled as the recorded termination reason",
+                "does not show observed usage",
+                "Do not infer termination timing relative to startup",
+                "or attribute earlier restarts to the same cause",
+                "explicitly name the missing evidence",
+                "memory utilisation metrics",
+            ),
+        ),
+    ],
+)
+def test_grounding_rules_reach_model_with_pasted_evidence(
+    model_script, evidence, expected_rules
+):
+    """Check actual ADK model input without using scripted output as proof of behaviour."""
+    service = InMemorySessionService()
+    session = service.create_session_sync(user_id="operator", app_name="test")
+    runner = Runner(agent=root_agent, session_service=service, app_name="test")
+    list(
+        runner.run(
+            new_message=types.Content(role="user", parts=[types.Part(text=evidence)]),
+            user_id="operator",
+            session_id=session.id,
+        )
+    )
+
+    (request,) = model_script["calls"]
+    instruction = " ".join(str(request.config.system_instruction).split())
+    assert all(rule in instruction for rule in expected_rules)
+    assert "## Missing evidence and uncertainty" in instruction
+    assert any(
+        part.text == evidence for turn in request.contents for part in turn.parts or []
+    )

@@ -19,3 +19,4 @@ See the [walkthrough](docs/walkthrough.md) for restricted Kubernetes access, loc
 - Local report and execution metadata captured without cloud telemetry.
 
 See the [investigation report](reports/live-kubernetes-investigation-20261205.md) and [execution metadata](reports/live-kubernetes-investigation-20261205.metadata.json) for the successful acceptance evidence.
+For offline evaluation checks and operator-controlled judge calibration, see the [evaluation guide](tests/eval/datasets/README.md).
