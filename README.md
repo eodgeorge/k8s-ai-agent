@@ -28,9 +28,11 @@ ADK starts `python -I -m k8s_investigator.mcp_server` with the current interpret
 
 The agent keeps the structured diagnostic dictionary in model history and evaluation traces, avoiding duplicate MCP text. Existing tool and model budgets apply. FastAPI closes the shared investigation and A2A Runner on shutdown. Standalone callers should use `async with Runner(...)` and `run_async` so the toolset closes its worker on the same event loop.
 
+See [CI and advisory review](docs/ci-pr-review.md) for workflow behaviour, identity prerequisites and operator activation.
+
 ## Validation status
 
-- 117 offline tests passed, including the 115-test baseline and two MCP integration tests.
+- 125 offline tests passed, including the 117-test MCP baseline and eight advisory review tests.
 - Live Kubernetes acceptance completed successfully on 5 December 2026.
 - Two unhealthy workloads investigated using restricted, read-only Kubernetes access.
 - Deployment rollout history and startup configuration changes analysed.
