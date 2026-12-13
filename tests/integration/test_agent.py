@@ -25,11 +25,12 @@ from google.genai import types
 from k8s_investigator.agent import root_agent
 
 
-def test_agent_stream(model_script) -> None:
+@pytest.mark.asyncio
+async def test_agent_stream(model_script) -> None:
     """Verify the agent streams a diagnostic response for raw Kubernetes logs."""
     session_service = InMemorySessionService()
 
-    session = session_service.create_session_sync(user_id="test_user", app_name="test")
+    session = await session_service.create_session(user_id="test_user", app_name="test")
     runner = Runner(agent=root_agent, session_service=session_service, app_name="test")
 
     message = types.Content(
@@ -45,14 +46,16 @@ def test_agent_stream(model_script) -> None:
         ],
     )
 
-    events = list(
-        runner.run(
-            new_message=message,
-            user_id="test_user",
-            session_id=session.id,
-            run_config=RunConfig(streaming_mode=StreamingMode.SSE),
-        )
-    )
+    async with runner:
+        events = [
+            event
+            async for event in runner.run_async(
+                new_message=message,
+                user_id="test_user",
+                session_id=session.id,
+                run_config=RunConfig(streaming_mode=StreamingMode.SSE),
+            )
+        ]
     assert len(events) > 0, "Expected at least one message"
 
     has_text_content = False
@@ -92,20 +95,21 @@ def test_agent_stream(model_script) -> None:
         ),
     ],
 )
-def test_grounding_rules_reach_model_with_pasted_evidence(
+@pytest.mark.asyncio
+async def test_grounding_rules_reach_model_with_pasted_evidence(
     model_script, evidence, expected_rules
 ):
     """Check actual ADK model input without using scripted output as proof of behaviour."""
     service = InMemorySessionService()
-    session = service.create_session_sync(user_id="operator", app_name="test")
+    session = await service.create_session(user_id="operator", app_name="test")
     runner = Runner(agent=root_agent, session_service=service, app_name="test")
-    list(
-        runner.run(
+    async with runner:
+        async for _ in runner.run_async(
             new_message=types.Content(role="user", parts=[types.Part(text=evidence)]),
             user_id="operator",
             session_id=session.id,
-        )
-    )
+        ):
+            pass
 
     (request,) = model_script["calls"]
     instruction = " ".join(str(request.config.system_instruction).split())

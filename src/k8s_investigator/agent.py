@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, Final
@@ -26,10 +27,13 @@ from google.adk.agents.callback_context import CallbackContext
 from google.adk.apps import App
 from google.adk.models import Gemini, LlmRequest, LlmResponse
 from google.adk.tools import BaseTool, ToolContext
+from google.adk.tools.mcp_tool.mcp_session_manager import StdioConnectionParams
+from google.adk.tools.mcp_tool.mcp_toolset import McpToolset
 from google.genai import types
+from mcp import StdioServerParameters
 
 from k8s_investigator.kubernetes import filter_text, investigate_live_kubernetes
-from k8s_investigator.tools import list_evidence_files, read_evidence_file
+from k8s_investigator.tools import list_evidence_files
 
 MODEL: Final[str] = "gemini-3.8-flash"
 MAX_MODEL_INPUT_BYTES: Final[int] = 65536
@@ -276,6 +280,36 @@ def before_tool(
     return None
 
 
+def evidence_toolset() -> McpToolset:
+    """Launch the installed local reader with only MCP's default environment."""
+    return McpToolset(
+        connection_params=StdioConnectionParams(
+            server_params=StdioServerParameters(
+                command=sys.executable,
+                args=["-I", "-m", "k8s_investigator.mcp_server"],
+                env={},
+            ),
+            timeout=30,
+        ),
+        tool_filter=["read_evidence_file"],
+    )
+
+
+def after_tool(
+    tool: BaseTool,
+    args: dict[str, Any],
+    tool_context: ToolContext,
+    tool_response: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Keep one diagnostic payload in model history and evaluation traces."""
+    if tool.name != "read_evidence_file" or "error" in tool_response:
+        return None
+    payload = tool_response.get("structuredContent")
+    if tool_response.get("isError") or not isinstance(payload, dict):
+        return {"error": "Evidence reader returned an invalid result."}
+    return payload
+
+
 def create_root_agent(model_name: str = MODEL) -> Agent:
     """Create the ADK agent, retaining the configured Gemini Enterprise model."""
     cleaned_model = model_name.strip() if isinstance(model_name, str) else ""
@@ -298,7 +332,8 @@ def create_root_agent(model_name: str = MODEL) -> Agent:
         before_model_callback=before_model,
         after_model_callback=record_model_response,
         before_tool_callback=before_tool,
-        tools=[list_evidence_files, read_evidence_file, investigate_live_kubernetes],
+        after_tool_callback=after_tool,
+        tools=[list_evidence_files, evidence_toolset(), investigate_live_kubernetes],
     )
 
 
