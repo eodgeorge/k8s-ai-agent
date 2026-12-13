@@ -1,0 +1,48 @@
+name: Kubernetes AI Agent CI
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      AGENTS_CLI_TELEMETRY: '0'
+      OTEL_SDK_DISABLED: 'true'
+      UV_NO_CACHE: '1'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Install and verify locked dependencies
+        run: |
+          python3.12 -m venv "$RUNNER_TEMP/uv"
+          "$RUNNER_TEMP/uv/bin/pip" install uv==0.13.10
+          export PATH="$RUNNER_TEMP/uv/bin:$PATH"
+          uv lock --check
+          uv sync --locked --all-extras --python 3.12
+          uv pip check
+      - name: Check code and documentation
+        run: |
+          .venv/bin/ruff check src scripts tests
+          .venv/bin/ruff format --check src scripts tests
+          .venv/bin/ty check src scripts tests
+          .venv/bin/codespell README.md GEMINI.md .agents-cli-spec.md docs src scripts infra/kubernetes tests/integration tests/unit .github/workflows
+      - name: Offline regression suite including STDIO MCP
+        run: .venv/bin/python -m pytest -q tests/unit tests/integration
+
+  container:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Build and check startup without external networking
+        run: bash scripts/ci_container.sh
