@@ -17,11 +17,13 @@
 from __future__ import annotations
 
 import pytest
+from google.adk.tools.mcp_tool.mcp_session_manager import StdioConnectionParams
+from google.adk.tools.mcp_tool.mcp_toolset import McpToolset
 from google.genai import types
 
 from k8s_investigator.agent import MODEL, app, create_root_agent, root_agent
 from k8s_investigator.kubernetes import investigate_live_kubernetes
-from k8s_investigator.tools import list_evidence_files, read_evidence_file
+from k8s_investigator.tools import list_evidence_files
 
 
 def test_agent_and_app_metadata() -> None:
@@ -34,11 +36,13 @@ def test_agent_and_app_metadata() -> None:
 
 def test_agent_tools_are_strictly_read_only() -> None:
     """Ensure only read-only tools are registered."""
-    assert root_agent.tools == [
-        list_evidence_files,
-        read_evidence_file,
-        investigate_live_kubernetes,
-    ]
+    listing, reader, live = root_agent.tools
+    assert listing is list_evidence_files
+    assert isinstance(reader, McpToolset)
+    assert reader.tool_filter == ["read_evidence_file"]
+    assert isinstance(reader.connection_params, StdioConnectionParams)
+    assert reader.connection_params.server_params.env == {}
+    assert live is investigate_live_kubernetes
     assert root_agent.model.retry_options.attempts == 1
 
 

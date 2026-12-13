@@ -26,6 +26,7 @@ from google.adk.models import LlmResponse
 from google.genai import types
 
 from k8s_investigator import fast_api_app, kubernetes
+from k8s_investigator.tools import read_evidence_file
 
 pytestmark = pytest.mark.asyncio(loop_scope="module")
 
@@ -491,6 +492,14 @@ async def test_historical_investigation(server_fixture, model_script):
     assert result.json()["live_collected"] is False
     assert result.json()["metadata"]["token_counts"]["total"] is None
     assert "Database connection refused" in model_script["calls"][1].model_dump_json()
+    assert result.json()["metadata"]["tools_invoked"] == ["read_evidence_file"]
+    (response,) = [
+        part.function_response.response
+        for turn in model_script["calls"][1].contents
+        for part in turn.parts or []
+        if part.function_response
+    ]
+    assert response == read_evidence_file("crashloop-vs.log")
 
 
 async def test_budget_exhaustion(server_fixture, model_script, monkeypatch):

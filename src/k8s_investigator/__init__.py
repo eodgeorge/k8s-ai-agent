@@ -16,6 +16,18 @@
 
 from __future__ import annotations
 
-from k8s_investigator.agent import app, root_agent
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from k8s_investigator.agent import app, root_agent
 
 __all__ = ["app", "root_agent"]
+
+
+def __getattr__(name: str) -> Any:
+    """Keep package exports available without loading ADK in the STDIO worker."""
+    if name in __all__:
+        from k8s_investigator import agent
+
+        return getattr(agent, name)
+    raise AttributeError(name)
