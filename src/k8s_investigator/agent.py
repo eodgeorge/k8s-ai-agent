@@ -22,17 +22,22 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, Final
 
+import httpx2
 from google.adk.agents import Agent
 from google.adk.agents.callback_context import CallbackContext
 from google.adk.apps import App
 from google.adk.models import Gemini, LlmRequest, LlmResponse
 from google.adk.tools import BaseTool, ToolContext
-from google.adk.tools.mcp_tool.mcp_session_manager import StdioConnectionParams
+from google.adk.tools.mcp_tool.mcp_session_manager import (
+    StdioConnectionParams,
+    StreamableHTTPConnectionParams,
+)
 from google.adk.tools.mcp_tool.mcp_toolset import McpToolset
 from google.genai import types
 from mcp import StdioServerParameters
 
 from k8s_investigator.kubernetes import filter_text, investigate_live_kubernetes
+from k8s_investigator.mcp_config import http_endpoint
 from k8s_investigator.tools import list_evidence_files
 
 MODEL: Final[str] = "gemini-3.8-flash"
@@ -281,16 +286,39 @@ def before_tool(
 
 
 def evidence_toolset() -> McpToolset:
-    """Launch the installed local reader with only MCP's default environment."""
-    return McpToolset(
-        connection_params=StdioConnectionParams(
+    """Select one reader per agent and let the Runner own its connection."""
+    endpoint = http_endpoint()
+    if endpoint is None:
+        params = StdioConnectionParams(
             server_params=StdioServerParameters(
                 command=sys.executable,
                 args=["-I", "-m", "k8s_investigator.mcp_server"],
                 env={},
             ),
             timeout=30,
-        ),
+        )
+    else:
+        # Keep credentials out of the connection parameter repr and session keys.
+        def local_client(headers=None, timeout=None, auth=None):
+            return httpx2.AsyncClient(
+                headers={
+                    **(headers or {}),
+                    "Authorization": f"Bearer {endpoint.token}",
+                },
+                timeout=timeout,
+                trust_env=False,
+                follow_redirects=False,
+            )
+
+        params = StreamableHTTPConnectionParams(
+            url=endpoint.url,
+            timeout=5,
+            sse_read_timeout=15,
+            terminate_on_close=False,
+            httpx_client_factory=local_client,
+        )
+    return McpToolset(
+        connection_params=params,
         tool_filter=["read_evidence_file"],
     )
 
