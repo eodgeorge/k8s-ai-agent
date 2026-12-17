@@ -23,10 +23,27 @@ from __future__ import annotations
 
 import functools
 import os
+from typing import TYPE_CHECKING
 
 from google.adk.artifacts import GcsArtifactService, InMemoryArtifactService
 from google.adk.cli.service_registry import get_service_registry
 from google.adk.cli.utils.service_factory import create_session_service_from_options
+
+if TYPE_CHECKING:
+    from k8s_investigator.investigation_memory import InvestigationMemory
+
+
+@functools.cache
+def get_memory_service() -> InvestigationMemory | None:
+    """Construct the optional process store only for trusted standalone requests."""
+    if os.getenv("K8S_AGENT_MEMORY") != "in-memory":
+        return None
+    from google.adk.memory import InMemoryMemoryService
+
+    from k8s_investigator.investigation_memory import InvestigationMemory
+
+    return InvestigationMemory(InMemoryMemoryService())
+
 
 SESSION_SERVICE_URI = "shared://session"
 ARTIFACT_SERVICE_URI = "shared://artifact"

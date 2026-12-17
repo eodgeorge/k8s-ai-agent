@@ -13,6 +13,8 @@
 # limitations under the License.
 
 import contextlib
+import functools
+import logging
 import os
 from collections.abc import AsyncIterator
 from typing import Any
@@ -50,7 +52,17 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         artifact_service=services.get_artifact_service(),
         auto_create_session=True,
     )
-    async with runner:
+    async with runner, contextlib.AsyncExitStack() as resources:
+        # Construct the private runner only on the first authorized comparison.
+        @functools.cache
+        def recall_runner() -> Runner:
+            from k8s_investigator.investigation_memory import create_recall_runner
+
+            private = create_recall_runner()
+            resources.push_async_callback(private.close)
+            return private
+
+        app.state.get_recall_runner = recall_runner
         app.state.runner = runner
         app.state.agent_app_name = adk_app.name
         await attach_a2a_routes(
@@ -140,19 +152,37 @@ async def investigate(payload: InvestigationRequest, request: Request) -> JSONRe
 
     runner = request.app.state.runner
     run = InvestigationRun(limit=model_call_limit())
-    token = investigation_run.set(run)
+    user_id = "local-operator"
+    comparison = False
+    if (
+        os.getenv("K8S_AGENT_MEMORY") == "in-memory"
+        and request.headers.get("X-Investigation-Memory") == "agent"
+    ):
+        from k8s_investigator.investigation_memory import memory_user
+
+        if principal := memory_user(request):
+            comparison = True
+            try:
+                runner = request.app.state.get_recall_runner()
+                user_id = principal
+            except Exception:
+                logging.getLogger(__name__).warning(
+                    "Historical comparison unavailable."
+                )
+    previous_context = investigation_run.set(run)
     session = None
     report = ""
     draft = ""
     round_number = 0
     final_text = False
     live_collected = live_attempted = False
+    findings = []
     failure = None
     status = 200
     try:
         session = await runner.session_service.create_session(
             app_name=runner.app_name,
-            user_id="local-operator",
+            user_id=user_id,
         )
         events = runner.run_async(
             user_id=session.user_id,
@@ -168,7 +198,10 @@ async def investigate(payload: InvestigationRequest, request: Request) -> JSONRe
                 for result in event.get_function_responses():
                     if result.name == "investigate_live_kubernetes":
                         live_attempted = True
-                        live_collected |= _live_result_ok(result.response or {})
+                        collection = result.response or {}
+                        if _live_result_ok(collection):
+                            live_collected = True
+                            findings = collection["findings"]
                 if run.stop_reason:
                     break
                 if round_number != len(run.calls):
@@ -197,7 +230,7 @@ async def investigate(payload: InvestigationRequest, request: Request) -> JSONRe
     except Exception:
         status, failure = 502, "Investigation model or execution failed."
     finally:
-        investigation_run.reset(token)
+        investigation_run.reset(previous_context)
         if session is not None:
             await runner.session_service.delete_session(
                 app_name=runner.app_name,
@@ -225,13 +258,29 @@ async def investigate(payload: InvestigationRequest, request: Request) -> JSONRe
             if not final_text
             else "The report is missing content in one or more required sections."
         )
-    if not failure and (payload.require_live or live_attempted) and not live_collected:
+    if (
+        not failure
+        and (payload.require_live or live_attempted or comparison)
+        and not live_collected
+    ):
         failure = "The live diagnostic tool did not return a valid collection result."
     if failure and status == 200:
         status = 422
+    memory = {}
+    if (
+        not failure
+        and session is not None
+        and os.getenv("K8S_AGENT_MEMORY") == "in-memory"
+    ):
+        from k8s_investigator.investigation_memory import requested_memory
+
+        memory = await requested_memory(
+            request, runner.app_name, session.id, report, findings
+        )
     return JSONResponse(
         status_code=status,
         content={
+            **memory,
             "report": report,
             "live_collected": live_collected,
             "metadata": {

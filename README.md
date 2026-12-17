@@ -110,3 +110,33 @@ See [CI and advisory review](docs/ci-pr-review.md) for workflow behaviour, ident
 
 See the [investigation report](reports/live-kubernetes-investigation-20261205.md) and [execution metadata](reports/live-kubernetes-investigation-20261205.metadata.json) for the successful acceptance evidence.
 For offline evaluation checks and operator-controlled judge calibration, see the [evaluation guide](tests/eval/datasets/README.md).
+
+## Optional investigation memory
+
+Memory defaults to off. To enable one volatile ADK store per process, run the following before startup.
+
+```bash
+export K8S_AGENT_MEMORY=in-memory
+```
+
+Unset the variable and restart to roll back. Workers do not share records. SQLite session persistence is independent and does not persist this store.
+
+Only a trusted ASGI host that authenticates and authorizes each request and supplies a Starlette authenticated user with a stable, unique, issuer-qualified identity can use this feature. The stock server supplies none. Never construct this identity from an unchecked header, request field or the shared local operator. The local operator still owns ordinary temporary diagnostic sessions. Protect the entire application and its session routes separately. Web/API accepts caller IDs and A2A can use anonymous conversation IDs. Neither has the standalone completion gate, so neither runner receives this store.
+
+For `POST /investigate`, use one `X-Investigation-Memory` header per request.
+
+- `remember` returns `memory_status`. A complete, STOP-confirmed report of at most 16,384 characters must pass screening. Only a validated live collection with a recognized current or last container reason qualifies. One synthetic event holds the first matching category in priority order below. No report text, workload names, logs, tools or session histories are copied.
+- `OOMKilled`, `CrashLoopBackOff` or `ImagePullBackOff` returns `historical_memory` with zero or one topic match for this app and hashed principal. Static hypotheses and checks describe an untrusted historical observation. Remediation is unverified. This direct lookup runs after completion and stays outside model context.
+- `agent` enables a live comparison. Ask the agent to compare current symptoms with earlier incidents. It can call `recall_investigation(topic)` once after a valid live collection in that session. An early attempt consumes the lookup and returns no history. The model receives only the screened topic match and fixed guidance, with instructions to label it historical. A comparison requires independently validated live collection even if the caller omits `require_live`. The normal STOP and six-section checks still apply.
+
+ADK records tool responses in sessions. For agent comparisons only, a dedicated Runner uses private, temporary in-memory sessions keyed by the authenticated principal digest. The shared Web/API session routes cannot list those sessions. The Runner uses the same agent factory, execution guards, artifact service and process memory store. Its toolset opens its own MCP connection on demand. Temporary sessions are deleted on success or failure. No comparison automatically writes memory.
+
+The process accepts 128 distinct investigation records until restart. Writes report `stored`, `ineligible`, `duplicate` or `full`. Backend errors or a one-second async timeout return `unavailable` without changing diagnostic success. Missing identity, disabled configuration, unsupported actions and failed investigations omit memory fields. The agent tool returns a generic error on backend failure. An optional lookup consumes a normal tool round within the existing model budget. No extra model call is mandatory.
+
+Run the mocked ASGI checks with the following command.
+
+```bash
+.venv/bin/python -m pytest -q tests/integration -k memory
+```
+
+A future Vertex AI Memory Bank adapter at the service factory needs authenticated tenant mapping, region and resource configuration, scoped access, retention and deletion policy, and validation of event, search, timeout and deduplication semantics before use.
