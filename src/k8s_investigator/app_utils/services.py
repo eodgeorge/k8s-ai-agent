@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import functools
 import os
+import re
 from typing import TYPE_CHECKING
 
 from google.adk.artifacts import GcsArtifactService, InMemoryArtifactService
@@ -33,16 +34,44 @@ if TYPE_CHECKING:
     from k8s_investigator.investigation_memory import InvestigationMemory
 
 
+def memory_enabled() -> bool:
+    """Only these modes enable authenticated standalone memory actions."""
+    return os.getenv("K8S_AGENT_MEMORY") in {"in-memory", "memory-bank"}
+
+
 @functools.cache
 def get_memory_service() -> InvestigationMemory | None:
-    """Construct the optional process store only for trusted standalone requests."""
-    if os.getenv("K8S_AGENT_MEMORY") != "in-memory":
+    """Construct one optional store without inheriting session or model settings."""
+    if not memory_enabled():
         return None
     from google.adk.memory import InMemoryMemoryService
 
     from k8s_investigator.investigation_memory import InvestigationMemory
 
-    return InvestigationMemory(InMemoryMemoryService())
+    if os.getenv("K8S_AGENT_MEMORY") == "in-memory":
+        return InvestigationMemory(InMemoryMemoryService())
+
+    project = os.getenv("MEMORY_BANK_PROJECT", "")
+    location = os.getenv("MEMORY_BANK_LOCATION", "")
+    bank_id = os.getenv("MEMORY_BANK_ID", "")
+    if not (
+        re.fullmatch(r"[a-z][a-z0-9-]{4,28}[a-z0-9]", project)
+        and re.fullmatch(r"[a-z]{2,16}-[a-z]{2,16}[1-9][0-9]?", location)
+        and re.fullmatch(r"[1-9][0-9]{0,18}", bank_id)
+    ):
+        raise ValueError(
+            "Invalid Memory Bank project ID, region or numeric resource ID."
+        )
+    # ADK can select Express Mode from the environment even with a project set.
+    if os.getenv("GOOGLE_API_KEY"):
+        raise ValueError("Memory Bank requires Application Default Credentials.")
+
+    from google.adk.memory import VertexAiMemoryBankService
+
+    backend = VertexAiMemoryBankService(
+        project=project, location=location, agent_engine_id=bank_id
+    )
+    return InvestigationMemory(backend, managed=True)
 
 
 SESSION_SERVICE_URI = "shared://session"

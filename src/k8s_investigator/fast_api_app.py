@@ -155,7 +155,7 @@ async def investigate(payload: InvestigationRequest, request: Request) -> JSONRe
     user_id = "local-operator"
     comparison = False
     if (
-        os.getenv("K8S_AGENT_MEMORY") == "in-memory"
+        services.memory_enabled()
         and request.headers.get("X-Investigation-Memory") == "agent"
     ):
         from k8s_investigator.investigation_memory import memory_user
@@ -267,11 +267,7 @@ async def investigate(payload: InvestigationRequest, request: Request) -> JSONRe
     if failure and status == 200:
         status = 422
     memory = {}
-    if (
-        not failure
-        and session is not None
-        and os.getenv("K8S_AGENT_MEMORY") == "in-memory"
-    ):
+    if not failure and session is not None and services.memory_enabled():
         from k8s_investigator.investigation_memory import requested_memory
 
         memory = await requested_memory(
