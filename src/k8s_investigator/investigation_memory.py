@@ -10,6 +10,7 @@ from typing import Any
 from fastapi import Request
 from google.adk.events import Event
 from google.adk.memory import BaseMemoryService
+from google.adk.memory.memory_entry import MemoryEntry
 from google.adk.tools import ToolContext
 from google.genai import types
 
@@ -28,6 +29,28 @@ GUIDANCE = {
     ),
 }
 MAX_RECORDS = 128
+MANAGED_TIMEOUT = 5.0
+
+
+def _managed_fact(topic: str) -> str:
+    """Canonical wire format for a single allowlisted collector observation."""
+    return f"k8s-investigator/v1 live-container-status {topic}"
+
+
+def _matches(entry: MemoryEntry, topic: str, managed: bool) -> bool:
+    """Managed search normalizes the author and role, and drops event IDs."""
+    if managed:
+        expected = types.Content(
+            role="user", parts=[types.Part(text=_managed_fact(topic))]
+        )
+        return entry.author == "user" and entry.content == expected
+    parts = entry.content.parts
+    return bool(
+        entry.author == "live_collector"
+        and parts
+        and len(parts) == 1
+        and parts[0].text == topic
+    )
 
 
 def observation(findings: list[dict[str, Any]], report: str) -> str | None:
@@ -51,7 +74,8 @@ def observation(findings: list[dict[str, Any]], report: str) -> str | None:
 class InvestigationMemory:
     """Limit process storage and deduplicate writes across concurrent requests."""
 
-    def __init__(self, backend: BaseMemoryService):
+    def __init__(self, backend: BaseMemoryService, *, managed: bool = False):
+        self.managed = managed
         self.backend = backend
         self._lock = threading.Lock()
         self._reserved: set[tuple[str, str, str]] = set()
@@ -68,6 +92,30 @@ class InvestigationMemory:
             if len(self._reserved) >= MAX_RECORDS:
                 return "full"
             self._reserved.add(key)
+        if self.managed:
+            # Keep the reservation even on cancellation. The remote create may
+            # complete after a deadline or a lost response.
+            try:
+                entry = MemoryEntry(
+                    content=types.Content(
+                        role="user", parts=[types.Part(text=_managed_fact(reason))]
+                    )
+                )
+                async with asyncio.timeout(MANAGED_TIMEOUT):
+                    await self.backend.add_memory(
+                        app_name=app,
+                        user_id=user,
+                        memories=[entry],
+                        custom_metadata={
+                            "wait_for_completion": True,
+                            "http_options": {"retry_options": {"attempts": 1}},
+                        },
+                    )
+                return "stored"
+            except Exception:
+                logging.getLogger(__name__).warning("Memory Bank write unconfirmed.")
+                return "indeterminate"
+
         stored = False
         try:
             event = Event(
@@ -75,9 +123,10 @@ class InvestigationMemory:
                 author="live_collector",
                 content=types.Content(parts=[types.Part(text=reason)]),
             )
-            await self.backend.add_events_to_memory(
-                app_name=app, user_id=user, events=[event]
-            )
+            async with asyncio.timeout(1):
+                await self.backend.add_events_to_memory(
+                    app_name=app, user_id=user, events=[event]
+                )
             stored = True
             return "stored"
         finally:
@@ -89,17 +138,14 @@ class InvestigationMemory:
         """Reconstruct static guidance only for exact, scoped observation matches."""
         if topic not in GUIDANCE:
             return []
-        result = await self.backend.search_memory(
-            app_name=app, user_id=user, query=topic
-        )
+        async with asyncio.timeout(MANAGED_TIMEOUT if self.managed else 1):
+            result = await self.backend.search_memory(
+                app_name=app,
+                user_id=user,
+                query=_managed_fact(topic) if self.managed else topic,
+            )
         for entry in result.memories[:10]:
-            parts = entry.content.parts
-            if (
-                entry.author == "live_collector"
-                and parts
-                and len(parts) == 1
-                and parts[0].text == topic
-            ):
+            if _matches(entry, topic, self.managed):
                 hypothesis, advice = GUIDANCE[topic]
                 return [
                     {
@@ -149,8 +195,7 @@ async def recall_investigation(topic: str, tool_context: ToolContext) -> dict[st
             return {"error": "Collect valid live evidence before historical lookup."}
         service = get_memory_service()
         if service is not None:
-            async with asyncio.timeout(1):
-                matches = await service.recall(session.app_name, session.user_id, topic)
+            matches = await service.recall(session.app_name, session.user_id, topic)
             return {"historical_memory": matches}
     except Exception:
         logging.getLogger(__name__).warning("Investigation memory unavailable.")
@@ -202,18 +247,15 @@ async def requested_memory(
         service = get_memory_service()
         if service is None:
             return {}
-        async with asyncio.timeout(1):
-            if action == "remember":
-                reason = observation(findings, report)
-                status = (
-                    await service.remember(app, user, investigation, reason)
-                    if reason
-                    else "ineligible"
-                )
-                return {"memory_status": status}
-            if action in GUIDANCE:
-                return {"historical_memory": await service.recall(app, user, action)}
-        return {}
+        if action == "remember":
+            reason = observation(findings, report)
+            status = (
+                await service.remember(app, user, investigation, reason)
+                if reason
+                else "ineligible"
+            )
+            return {"memory_status": status}
+        return {"historical_memory": await service.recall(app, user, action)}
     except Exception:
         logging.getLogger(__name__).warning("Investigation memory unavailable.")
         return {"memory_status": "unavailable"}

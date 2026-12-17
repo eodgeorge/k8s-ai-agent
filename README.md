@@ -119,19 +119,41 @@ Memory defaults to off. To enable one volatile ADK store per process, run the fo
 export K8S_AGENT_MEMORY=in-memory
 ```
 
-Unset the variable and restart to roll back. Workers do not share records. SQLite session persistence is independent and does not persist this store.
+For an existing managed Memory Bank, set all four variables before startup.
+
+| Variable | Value |
+| --- | --- |
+| `K8S_AGENT_MEMORY` | `memory-bank` |
+| `MEMORY_BANK_PROJECT` | Project ID of the existing bank |
+| `MEMORY_BANK_LOCATION` | Bank region, for example `europe-west2` |
+| `MEMORY_BANK_ID` | Numeric resource ID without a resource path |
+
+Use Application Default Credentials (ADC). Leave `GOOGLE_API_KEY` unset because ADK can select Express Mode. Use a standard project ID, a regional location and the numeric bank ID alone. The application validates their syntax on first authorized use. Missing or invalid settings make the requested memory operation unavailable. There is no volatile fallback. These settings are independent of model location, Agent Engine sessions, SQLite and artifacts.
+
+Unset `K8S_AGENT_MEMORY` and restart every worker to disable memory. Selecting `in-memory` and restarting restores volatile storage. Neither action deletes remote data.
 
 Only a trusted ASGI host that authenticates and authorizes each request and supplies a Starlette authenticated user with a stable, unique, issuer-qualified identity can use this feature. The stock server supplies none. Never construct this identity from an unchecked header, request field or the shared local operator. The local operator still owns ordinary temporary diagnostic sessions. Protect the entire application and its session routes separately. Web/API accepts caller IDs and A2A can use anonymous conversation IDs. Neither has the standalone completion gate, so neither runner receives this store.
 
 For `POST /investigate`, use one `X-Investigation-Memory` header per request.
 
-- `remember` returns `memory_status`. A complete, STOP-confirmed report of at most 16,384 characters must pass screening. Only a validated live collection with a recognized current or last container reason qualifies. One synthetic event holds the first matching category in priority order below. No report text, workload names, logs, tools or session histories are copied.
+- `remember` returns `memory_status`. A complete, STOP-confirmed report of at most 16,384 characters must pass screening. Only a validated live collection with a recognized current or last container reason qualifies. Only the first matching category in priority order below is retained. No report text, workload names, logs, tools or session histories are copied.
 - `OOMKilled`, `CrashLoopBackOff` or `ImagePullBackOff` returns `historical_memory` with zero or one topic match for this app and hashed principal. Static hypotheses and checks describe an untrusted historical observation. Remediation is unverified. This direct lookup runs after completion and stays outside model context.
 - `agent` enables a live comparison. Ask the agent to compare current symptoms with earlier incidents. It can call `recall_investigation(topic)` once after a valid live collection in that session. An early attempt consumes the lookup and returns no history. The model receives only the screened topic match and fixed guidance, with instructions to label it historical. A comparison requires independently validated live collection even if the caller omits `require_live`. The normal STOP and six-section checks still apply.
 
 ADK records tool responses in sessions. For agent comparisons only, a dedicated Runner uses private, temporary in-memory sessions keyed by the authenticated principal digest. The shared Web/API session routes cannot list those sessions. The Runner uses the same agent factory, execution guards, artifact service and process memory store. Its toolset opens its own MCP connection on demand. Temporary sessions are deleted on success or failure. No comparison automatically writes memory.
 
-The process accepts 128 distinct investigation records until restart. Writes report `stored`, `ineligible`, `duplicate` or `full`. Backend errors or a one-second async timeout return `unavailable` without changing diagnostic success. Missing identity, disabled configuration, unsupported actions and failed investigations omit memory fields. The agent tool returns a generic error on backend failure. An optional lookup consumes a normal tool round within the existing model budget. No extra model call is mandatory.
+### Storage and failure semantics
+
+Both modes reserve at most 128 distinct investigations per process until restart. Repeating the same app, principal and investigation returns `duplicate`. New investigations at capacity return `full`. Neither status confirms remote persistence. Each HTTP investigation gets a new session ID.
+
+- In-memory mode stores one synthetic collector event. It uses a one-second async deadline and releases failed reservations. Workers do not share data.
+- Memory Bank uses ADK `add_memory` with a single text fact such as `k8s-investigator/v1 live-container-status OOMKilled`. It requests completion of the direct create with one initial HTTP attempt. It never requests event extraction or consolidation. A normal completed call returns `stored`. A write exception or deadline returns `indeterminate`. The process retains the reservation even on cancellation. A remote write may finish later. Check before resubmitting.
+- Managed writes and searches each have a five-second cooperative async deadline. There is no application retry. SDK polling, credential setup and cancellation are outside hard wall-clock guarantees. Search uses app and principal scope and similarity ranking. Only the first ten returned candidates are checked and at most one exact match is used. ADK can return partial results. A miss does not establish that a write failed.
+- ADK maps retrieved facts to user-authored content. Only the exact versioned text in one user text part is accepted. The marker identifies the format and cannot authenticate the writer. Restrict bank writes to the trusted application and isolate the bank from arbitrary writers. IDs, timestamps and custom metadata do not establish provenance. Guidance comes exclusively from local templates.
+
+Failed diagnostics never trigger ingestion. Disabled mode and unauthenticated requests omit memory fields. A failed direct lookup returns `unavailable` and a failed agent lookup returns a generic tool error. Optional agent lookup consumes an existing tool round without increasing the model budget.
+
+Managed records may outlive every worker. Fresh processes, replicas and new investigations can create duplicate facts. Before production, define retention and deletion for memories and revisions, capacity and cost monitoring, reconciliation of ambiguous writes and any required cross-replica deduplication. The application does not enforce these globally.
 
 Run the mocked ASGI checks with the following command.
 
@@ -139,4 +161,4 @@ Run the mocked ASGI checks with the following command.
 .venv/bin/python -m pytest -q tests/integration -k memory
 ```
 
-A future Vertex AI Memory Bank adapter at the service factory needs authenticated tenant mapping, region and resource configuration, scoped access, retention and deletion policy, and validation of event, search, timeout and deduplication semantics before use.
+For operator acceptance, use the same authenticated principal to remember a qualifying live investigation, restart the server with the same bank and request its exact topic. Then request an agent comparison and check live evidence and the tool list. Repeat with an unrelated principal to verify isolation. Use an isolated test scope so older matches cannot obscure the result. This exercise involves live services and is separate from the mocked suite.

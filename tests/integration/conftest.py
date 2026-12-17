@@ -130,3 +130,75 @@ def comparison_model(monkeypatch, model_script):
             yield
 
     return scripted
+
+
+@pytest.fixture
+def mock_memory_bank(monkeypatch):
+    """Exercise real ADK fact conversion against a fake scoped platform client."""
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    import agentplatform
+
+    from k8s_investigator.app_utils import services
+
+    class Bank:
+        def __init__(self):
+            self.writes = []
+            self.reads = []
+
+        async def create(self, *, name, fact, scope, config):
+            options = agentplatform.types.MemoryConfig.model_validate(config)
+            assert options.wait_for_completion is True
+            assert options.http_options.retry_options.attempts == 1
+            self.writes.append((name, scope, fact))
+            return SimpleNamespace(done=True)
+
+        async def retrieve(self, *, name, scope, similarity_search_params):
+            self.reads.append((name, scope, similarity_search_params))
+
+            async def results():
+                # Like semantic search, return unrelated facts in the same scope too.
+                for resource, owner, fact in self.writes:
+                    if resource == name and owner == scope:
+                        yield SimpleNamespace(
+                            memory=SimpleNamespace(
+                                fact=fact, update_time=None, metadata={}
+                            )
+                        )
+
+            return results()
+
+    bank = Bank()
+    client = Mock(
+        return_value=SimpleNamespace(
+            aio=SimpleNamespace(memory_banks=SimpleNamespace(memories=bank))
+        )
+    )
+    monkeypatch.setattr(agentplatform, "Client", client)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    monkeypatch.setenv("K8S_AGENT_MEMORY", "memory-bank")
+    monkeypatch.setenv("MEMORY_BANK_PROJECT", "fixture-project")
+    monkeypatch.setenv("MEMORY_BANK_LOCATION", "europe-west2")
+    monkeypatch.setenv("MEMORY_BANK_ID", "123")
+    services.get_memory_service.cache_clear()
+    try:
+        yield bank, client
+    finally:
+        services.get_memory_service.cache_clear()
+
+
+@pytest.fixture
+def memory_enabled(monkeypatch, request):
+    """Use a fresh process service for each test."""
+    from k8s_investigator.app_utils import services
+
+    if getattr(request, "param", None) == "memory-bank":
+        request.getfixturevalue("mock_memory_bank")
+    else:
+        monkeypatch.setenv("K8S_AGENT_MEMORY", "in-memory")
+    services.get_memory_service.cache_clear()
+    try:
+        yield services.get_memory_service()
+    finally:
+        services.get_memory_service.cache_clear()

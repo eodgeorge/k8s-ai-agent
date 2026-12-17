@@ -661,19 +661,7 @@ async def test_collection_contract_accepts_no_unhealthy_pods_and_rejects_partial
     assert not fast_api_app._live_result_ok({**valid, "unhealthy_count": 1})
 
 
-@pytest.fixture
-def memory_enabled(monkeypatch):
-    """Use a fresh process service for each test."""
-    from k8s_investigator.app_utils import services
-
-    monkeypatch.setenv(agent_setting("MEMORY"), "in-memory")
-    services.get_memory_service.cache_clear()
-    try:
-        yield services.get_memory_service()
-    finally:
-        services.get_memory_service.cache_clear()
-
-
+@pytest.mark.parametrize("memory_enabled", ["in-memory", "memory-bank"], indirect=True)
 async def test_controlled_memory(
     server_fixture,
     model_script,
@@ -813,11 +801,17 @@ async def test_controlled_memory(
 
         for method, action in [
             ("search_memory", topic),
-            ("add_events_to_memory", "remember"),
+            (
+                "add_memory" if memory_enabled.managed else "add_events_to_memory",
+                "remember",
+            ),
         ]:
             monkeypatch.setattr(memory_enabled.backend, method, broken)
             body = await run(action, live=True)
-            assert body["memory_status"] == "unavailable"
+            if memory_enabled.managed and action == "remember":
+                assert body["memory_status"] == "indeterminate"
+            else:
+                assert body["memory_status"] == "unavailable"
             assert body["report"] == COMPLETE_REPORT
             assert "private backend" not in str(body)
         degraded = await compare()
@@ -825,6 +819,13 @@ async def test_controlled_memory(
         assert degraded.json()["report"] == COMPLETE_REPORT
         assert "Historical lookup unavailable" in last_tool_result()
         assert "private backend" not in last_tool_result()
+
+        if memory_enabled.managed:
+            from k8s_investigator.app_utils import services
+
+            services.get_memory_service.cache_clear()
+            monkeypatch.delenv("MEMORY_BANK_ID")
+            assert (await run("remember", live=True))["memory_status"] == "unavailable"
 
 
 async def test_memory_boundaries(memory_enabled, monkeypatch):
