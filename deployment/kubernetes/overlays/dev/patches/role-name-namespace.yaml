@@ -1,0 +1,6 @@
+- op: replace
+  path: /metadata/name
+  value: ai-proj-k8s-dev-diagnostics-reader
+- op: add
+  path: /metadata/namespace
+  value: default

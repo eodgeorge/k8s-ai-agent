@@ -1,6 +1,6 @@
 # GKE learning environment
 
-This directory provisions infrastructure only. The three roots target `agent-k8s-management-516108` in London. Each pins HashiCorp Google 7.46.2. Use Terraform 1.12 or newer in the 1.x series, Python 3.11+, Bash, jq, gcloud, the GKE auth plugin and kubectl. The local checks used Terraform 1.17.2 on Linux amd64.
+Terraform manages infrastructure. The separate [investigator package](#investigator-identity-on-gke) manages Kubernetes identity and read access. The three roots target `agent-k8s-management-516108` in London. Each pins HashiCorp Google 7.46.2. Use Terraform 1.12 or newer in the 1.x series, Python 3.11+, Bash, jq, gcloud, the GKE auth plugin and kubectl. The local checks used Terraform 1.17.2 on Linux amd64.
 
 | Root | Empty-state plan | Lifetime and state |
 | --- | ---: | --- |
@@ -23,7 +23,7 @@ Every root validates `environment = "dev"`. [Backend blocks](https://developer.h
 | Artifact Registry | `ai-proj-k8s-dev-registry` |
 | Node and runtime account IDs | `ai-proj-k8s-dev-nodes`, `ai-proj-k8s-dev-runtime` |
 | Custom role IDs | `aiProjK8sDevPredict`, `aiProjK8sDevMemory` |
-| Future namespace and ServiceAccount | `ai-proj-k8s-dev`, `ai-proj-k8s-dev-investigator` |
+| Namespace and ServiceAccount | `ai-proj-k8s-dev`, `ai-proj-k8s-dev-investigator` |
 
 The state bucket and registry carry `lifecycle=persistent`. The cluster and both node configurations carry `lifecycle=ephemeral`. All use `project=ai-proj`, `workload=k8s-ai-agent`, `environment=dev` and `managed_by=terraform`. These are Google resource labels. The pinned provider exposes no corresponding labels on these VPC, subnet, IAM or API registration resources.
 
@@ -41,7 +41,7 @@ The [node account](https://docs.cloud.google.com/kubernetes-engine/docs/how-to/s
 
 The runtime account has [prediction](https://docs.cloud.google.com/gemini/platform/models/access-control) and three [Memory Bank permissions](https://docs.cloud.google.com/gemini/platform/scale/memory-bank/setup) for direct create, get (completion polling and readback) and retrieve. No list, generation, deletion or session grants. The [memory condition](https://docs.cloud.google.com/gemini/platform/scale/memory-bank/iam-conditions) requires the ADK app scope and a user scope. It is project-wide across matching scopes, not bank-specific or a substitute for user authentication. Verify conditional access for long-running operations with the actual runtime principal before enabling memory. Stop on denied access and investigate the permission check. Do not broaden to Vertex AI User. Review inherited grants separately.
 
-The temporary root authorizes the future `ai-proj-k8s-dev-investigator` Kubernetes service account in namespace `ai-proj-k8s-dev` to impersonate the runtime account via [GKE Workload Identity Federation](https://docs.cloud.google.com/kubernetes-engine/docs/how-to/workload-identity). The next phase must annotate that account with `iam.gke.io/gcp-service-account` and the runtime email. The pool is shared across GKE clusters in this project. Restrict who can create matching namespaces, service accounts and Pods on any such cluster. No Kubernetes object or GitHub trust is created here.
+The temporary root authorizes the `ai-proj-k8s-dev-investigator` Kubernetes service account in namespace `ai-proj-k8s-dev` to impersonate the runtime account via [GKE Workload Identity Federation](https://docs.cloud.google.com/kubernetes-engine/docs/how-to/workload-identity). The Kubernetes package annotates that account with `iam.gke.io/gcp-service-account` and the runtime email. The pool is shared across GKE clusters in this project. Restrict who can create matching namespaces, service accounts and Pods on any such cluster. Terraform creates no Kubernetes object or GitHub trust.
 
 [GKE identity sameness](https://docs.cloud.google.com/kubernetes-engine/docs/concepts/workload-identity) means the named subject alone cannot prove the originating cluster. A cluster principal set alone covers every workload there. Separate grants would allow either principal. [Principal subject conditions](https://docs.cloud.google.com/iam/docs/conditions-attribute-reference) are documented for principal access boundary bindings. Do not assume they can narrow this service account allow policy. Before granting access, require a trusted single-cluster pool or enforce namespace and account exclusivity across every cluster. For stronger isolation evaluate binding the unique Kubernetes ServiceAccount UID after creation in a separate phase, including revocation on recreation, or isolate the project.
 
@@ -167,6 +167,146 @@ unset KUBECONFIG
 ```
 
 Confirm cluster and network listings are empty. Check for residual disks, IPs and load balancers in billing and Compute Engine. Retain the bootstrap state and protected backups. Securely dispose of saved plans and the temporary operator kubeconfig. No Memory Bank data or Git AI Agent resources belong to this destroy plan.
+
+## Investigator identity on GKE
+
+The [dev overlay](kubernetes/overlays/dev/) owns four objects outside Terraform. The application namespace and ServiceAccount are separate from the diagnostic Role and RoleBinding in `default`. The binding explicitly names the application namespace. No Namespace object for `default` is managed. The collector reads Pods, logs, events, Deployment owners and ReplicaSet history. Deployment list is retained for parity with the KIND permission contract. These grants cover all matching resources in `default`, including potentially sensitive logs.
+
+Restrict who can create or change Pods and workload controllers in `ai-proj-k8s-dev`, mint ServiceAccount tokens, impersonate identities or edit bindings. A Pod using this identity can acquire its Google privileges even with Kubernetes token automount disabled. Review existing grants and namespace ownership before proceeding. Never take over unrelated objects or force field conflicts.
+
+### Base and environment overlays
+
+- [base/](kubernetes/base/) defines the generic investigator ServiceAccount with token automount disabled, common application labels and the shared eight read permissions. Render this layer for inspection only. It lacks a deployment namespace, Google identity and authorization binding.
+- [overlays/dev/](kubernetes/overlays/dev/) includes the base through `resources`, alongside its Namespace and RoleBinding. Its labels cover all four objects, including the two created only here. No label selectors are changed.
+- [overlays/dev/patches/](kubernetes/overlays/dev/patches/) contains targeted JSON patches. `service-account-patch.yaml` sets the account name, application namespace and Google runtime annotation. `role-name-namespace.yaml` names the Role and places it in `default`. The binding explicitly references the final Role and cross-namespace subject. Avoid global namespace and name transformations that could relocate the access grant or invalidate these references.
+
+Deploy only reviewed environment overlays. Each environment needs its own approved Google runtime identity and Terraform trust matching its exact Kubernetes principal. The directory and namespace conventions are `dev` → `ai-proj-k8s-dev`, `staging` → `ai-proj-k8s-stg` and `production` → `ai-proj-k8s-prod`. Only dev is active. Staging and production contain only `patches/.gitkeep`. Never recursively render every environment. Activate each separately after reviewing infrastructure, state isolation, IAM, diagnostic targets and cluster access. Add its own Kustomization, resources, named patches and tests. Terraform still accepts dev only.
+
+When a workload is approved, use the overlay's `images` field to match the base image by `name` and pin its immutable `digest` (`sha256:…`). Promote the same verified digest through reviewed overlay changes. There is no workload or image reference in this package today.
+
+### Render locally
+
+From the repository root, inspect the two shared objects and then the four final dev objects. The offline tests use the existing Python environment and kubectl with Kustomize (validated with v1.36.1 and v5.8.1).
+
+```bash
+KUBECONFIG=/dev/null kubectl kustomize deployment/kubernetes/base
+KUBECONFIG=/dev/null kubectl kustomize deployment/kubernetes/overlays/dev
+```
+
+For operator admission, use Bash to capture only the dev overlay in a protected directory. Review the complete render and split that same snapshot for namespace-first admission.
+
+```bash
+set -euo pipefail
+umask 077
+work=$(mktemp -d)
+.venv/bin/python -m pytest -q tests/deployment
+KUBECONFIG=/dev/null kubectl kustomize deployment/kubernetes/overlays/dev > "$work/all.yaml"
+cat "$work/all.yaml"
+.venv/bin/python - "$work" <<'PY'
+from pathlib import Path
+import sys
+import yaml
+root = Path(sys.argv[1])
+docs = list(yaml.safe_load_all((root / "all.yaml").read_text()))
+assert sorted(d["kind"] for d in docs) == ["Namespace", "Role", "RoleBinding", "ServiceAccount"]
+for d in docs:
+    (root / (d["kind"] + ".yaml")).write_text(yaml.safe_dump(d))
+PY
+```
+
+### Operator-only admission and apply
+
+Use the same shell after approval. Obtain fresh DNS credentials in an isolated file. Stop on any unexpected project, location, context or cluster. Check for existing names before first installation and inspect any pre-existing objects for ownership and additional grants.
+
+```bash
+project=agent-k8s-management-516108
+zone=europe-west2-a
+cluster=ai-proj-k8s-dev-gke
+ns=ai-proj-k8s-dev
+sa="$ns-investigator"
+runtime="$ns-runtime@$project.iam.gserviceaccount.com"
+ctx="gke_${project}_${zone}_${cluster}"
+export KUBECONFIG="$work/operator.kubeconfig"
+gcloud container clusters get-credentials "$cluster" --project="$project" --zone="$zone" --dns-endpoint
+test "$(kubectl config current-context)" = "$ctx"
+operator_kubectl() { kubectl --context="$ctx" "$@"; }
+operator_kubectl get namespace "$ns" --ignore-not-found
+operator_kubectl get role "$ns-diagnostics-reader" -n default --ignore-not-found
+operator_kubectl get rolebinding "$ns-investigator-read" -n default --ignore-not-found
+access=(-f "$work/ServiceAccount.yaml" -f "$work/Role.yaml" -f "$work/RoleBinding.yaml")
+apply_args=(--server-side --field-manager=ai-proj-k8s-dev-identity)
+operator_kubectl apply "${apply_args[@]}" --dry-run=server -f "$work/Namespace.yaml" -o yaml
+```
+
+Review admission output before each real apply. A dry-run namespace does not exist for subsequent requests. Approve and create it first, then inspect the remaining server-side dry run.
+
+```bash
+operator_kubectl apply "${apply_args[@]}" -f "$work/Namespace.yaml"
+operator_kubectl wait --for=jsonpath='{.status.phase}'=Active namespace/"$ns" --timeout=60s
+operator_kubectl get serviceaccount "$sa" -n "$ns" --ignore-not-found
+operator_kubectl apply "${apply_args[@]}" --dry-run=server "${access[@]}" -o yaml
+```
+
+After approval, apply and verify the account, Role and binding.
+
+```bash
+operator_kubectl apply "${apply_args[@]}" "${access[@]}"
+operator_kubectl get serviceaccount "$sa" -n "$ns" -o json |
+  jq -e --arg runtime "$runtime" '.automountServiceAccountToken == false and .metadata.annotations["iam.gke.io/gcp-service-account"] == $runtime'
+operator_kubectl get role "$ns-diagnostics-reader" -n default -o yaml
+operator_kubectl get rolebinding "$ns-investigator-read" -n default -o yaml
+```
+
+### Effective access checks
+
+An authorized operator needs impersonation rights for the ServiceAccount and [its groups](https://kubernetes.io/docs/reference/access-authn-authz/authentication/#service-account-tokens). Never grant these rights to the investigator. Run [can-i](https://kubernetes.io/docs/reference/kubectl/generated/kubectl_auth/kubectl_auth_can-i/) for each expected answer. Stop on an error, unexpected allow or missing read. Inspect other bindings, group grants and GKE IAM before running any workload. A failed impersonation request is inconclusive.
+
+```bash
+as_investigator=(--as="system:serviceaccount:$ns:$sa" --as-group=system:authenticated
+  --as-group=system:serviceaccounts --as-group="system:serviceaccounts:$ns")
+check_access() {
+  local expected=$1 answer status=0
+  shift
+  answer=$(operator_kubectl auth can-i "${as_investigator[@]}" "$@") || status=$?
+  printf '%s -> %s (expected %s)\n' "$*" "$answer" "$expected"
+  [[ "$expected:$answer:$status" == yes:yes:0 || "$expected:$answer:$status" == no:no:1 ]]
+}
+for resource in pods deployments.apps replicasets.apps; do
+  for verb in get list; do check_access yes "$verb" "$resource" -n default; done
+  for verb in create update patch delete deletecollection watch; do
+    check_access no "$verb" "$resource" -n default
+  done
+done
+check_access yes get pods --subresource=log -n default
+check_access yes list events -n default
+for resource in secrets configmaps; do
+  for verb in get list watch; do check_access no "$verb" "$resource" -n default; done
+done
+for sub in exec attach proxy portforward; do
+  for verb in get create; do check_access no "$verb" pods --subresource="$sub" -n default; done
+done
+check_access no create roles.rbac.authorization.k8s.io -n default
+check_access no create rolebindings.rbac.authorization.k8s.io -n default
+check_access no list nodes
+check_access no list pods --all-namespaces
+for target in kube-system "$ns"; do check_access no list pods -n "$target"; done
+```
+
+### Future credentials and cleanup
+
+Before live diagnostics, test ADC through the GKE metadata server in a separately approved workload. Confirm the runtime principal in audit evidence and verify allowed and denied operations without printing tokens. Neither the annotation nor impersonation proves Google authentication. For Kubernetes API reads, keep automount off and explicitly project a short-lived, rotating [API audience token](https://kubernetes.io/docs/concepts/security/service-accounts/) alongside the namespace root CA bundle. Verify TLS and the expected ServiceAccount identity, reload rotated credentials and fail closed. Do not mount an operator kubeconfig, create a token Secret or grant ConfigMap reads.
+
+For approved removal on a retained cluster, first stop all consumers, recheck the context and confirm ownership. Remove the binding first. Leave the application namespace in place unless separately reviewed as empty and disposable. Never delete the whole Kustomization as a shortcut.
+
+```bash
+test "$(kubectl config current-context)" = "$ctx"
+operator_kubectl delete -f "$work/RoleBinding.yaml"
+operator_kubectl delete -f "$work/Role.yaml"
+operator_kubectl delete -f "$work/ServiceAccount.yaml"
+unset KUBECONFIG
+```
+
+Securely dispose of the temporary operator directory after use. Terraform cluster teardown already removes Kubernetes objects with the cluster. Keep both persistent Terraform roots and the existing Memory Bank intact. On recreation, confirm the Terraform workload trust, obtain fresh credentials and repeat rendering, admission and verification even when the context name is unchanged.
 
 ## Deployment prerequisites
 
