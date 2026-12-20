@@ -1,0 +1,13 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ai-proj-k8s-dev-investigator-read
+  namespace: default
+subjects:
+  - kind: ServiceAccount
+    name: ai-proj-k8s-dev-investigator
+    namespace: ai-proj-k8s-dev
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: ai-proj-k8s-dev-diagnostics-reader
