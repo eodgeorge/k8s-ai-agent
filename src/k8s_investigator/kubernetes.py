@@ -1,4 +1,4 @@
-"""Bounded, read-only diagnostics for the operator's local Kind cluster."""
+"""Bounded, read-only diagnostics for KIND and in-cluster execution."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ import stat
 import subprocess
 import tempfile
 import time
+from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Any
 
@@ -29,7 +30,7 @@ LOG_BYTES = 1800
 COMMAND_SECONDS = 5
 
 SENSITIVE_LINE = re.compile(
-    r"password|passwd|pwd\s*[:=]|secret|token|authorization|cookie|"
+    r"bearer\s+|password|passwd|pwd\s*[:=]|secret|token|authorization|cookie|"
     r"api[-_ ]?key|private[-_ ]?key|credential|client[-_]?(?:certificate|key)-data|"
     r"[a-z][\w+.-]*://[^\s/]+@|[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}\."
     r"[A-Za-z0-9_-]{12,}|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|\bAIza[\w-]{35}\b",
@@ -39,6 +40,18 @@ PRIVATE_BLOCK = re.compile(
     r"-----BEGIN [^-]*PRIVATE KEY-----.*?(?:-----END [^-]*PRIVATE KEY-----|\Z)",
     re.DOTALL,
 )
+
+
+class CollectionError(Exception):
+    """Abort the entire collection, even during an optional evidence read."""
+
+
+def backend() -> str:
+    """Select only from trusted process configuration, never tool arguments."""
+    value = os.getenv("K8S_AGENT_BACKEND", "kind")
+    if value not in ("kind", "in-cluster"):
+        raise CollectionError("Invalid K8S_AGENT_BACKEND. Select kind or in-cluster.")
+    return value
 
 
 class DiagnosticError(Exception):
@@ -151,7 +164,211 @@ def kubeconfig(endpoint: str, ca: str, token: str) -> dict[str, Any]:
     }
 
 
-class Kubernetes:
+class Diagnostics(ABC):
+    """Shared projections, ownership checks and sampling for both transports."""
+
+    @abstractmethod
+    def _read(
+        self, resource: str, name: str | None = None, *, selector: str | None = None
+    ) -> dict[str, Any]:
+        """Read one object or a bounded namespaced list."""
+
+    @abstractmethod
+    def _logs(self, pod: str, container: str, previous: bool) -> str:
+        """Return a bounded timestamped tail."""
+
+    def list_pods(self) -> list[dict[str, Any]]:
+        """Identify unhealthy pods using phase, readiness and container state."""
+        result = self._read("pods")
+        findings = []
+        for pod in result.get("items", []):
+            status = _pod_status(pod)
+            if status["phase"] != "Succeeded" and (
+                status["phase"] != "Running"
+                or not status["ready"]
+                or any(
+                    c["restarts"] or "waiting" in c["state"]
+                    for c in status["containers"]
+                )
+            ):
+                findings.append(status)
+        findings.sort(
+            key=lambda pod: (
+                not any(
+                    c["state"].get("waiting", {}).get("reason") == "CrashLoopBackOff"
+                    for c in pod["containers"]
+                ),
+                pod["ready"],
+                pod["name"],
+            )
+        )
+        return findings
+
+    def get_pod_status(self, pod: str) -> dict[str, Any]:
+        """Get fresh status for one pod, projecting only diagnostic fields."""
+        return _pod_status(self._read("pods", _name(pod, pod=True)))
+
+    def get_rollout(self, owner: dict[str, Any]) -> dict[str, Any]:
+        """Verify the Pod → ReplicaSet → Deployment chain and project rollout evidence."""
+        if owner["kind"] != "ReplicaSet" or owner["api_version"] != "apps/v1":
+            return {
+                "kind": "other_controller",
+                "history": "Deployment ownership unavailable.",
+            }
+        replica_set = self._get_owner("replicasets.apps", owner)
+        result = {
+            "kind": "replicaset_managed",
+            "affected_replica_set": owner["name"],
+            "affected_revision": _revision(replica_set),
+            "affected_replica_set_created_at": _field(
+                replica_set["metadata"].get("creationTimestamp")
+            ),
+        }
+        parent = _controller(replica_set["metadata"])
+        if (
+            not parent
+            or parent["kind"] != "Deployment"
+            or parent["api_version"] != "apps/v1"
+        ):
+            return {**result, "history": "ReplicaSet has no Deployment controller."}
+        try:
+            deployment = self._get_owner("deployments.apps", parent)
+        except DiagnosticError as exc:
+            return {**result, "history": str(exc)}
+        desired = _revision(deployment)
+        result.update(
+            kind="deployment_managed",
+            deployment=parent["name"],
+            desired_revision=desired,
+            rollout_status=_deployment_status(deployment),
+        )
+        try:
+            objects = self._read("replicasets.apps")
+        except DiagnosticError as exc:
+            return {**result, "history": str(exc)}
+        owned = []
+        for item in objects.get("items", []):
+            metadata = item["metadata"]
+            if (
+                item.get("kind", "ReplicaSet") == "ReplicaSet"
+                and item.get("apiVersion", "apps/v1") == "apps/v1"
+                and metadata.get("namespace") == NAMESPACE
+                and _controller(metadata) == parent
+            ):
+                owned.append(item)
+        if not any(item["metadata"]["uid"] == owner["uid"] for item in owned):
+            return {
+                **result,
+                "history": "Affected ReplicaSet disappeared from the history snapshot.",
+            }
+        owned.sort(key=lambda item: _revision(item) or 0, reverse=True)
+        earlier = [
+            item for item in owned if desired and 0 < (_revision(item) or 0) < desired
+        ]
+        previous = earlier[0] if earlier else None
+        ambiguous = (
+            previous is not None
+            and sum(_revision(item) == _revision(previous) for item in earlier) > 1
+        )
+        # Prioritize the affected, desired and comparison revisions in the sample.
+        priority = {
+            owner["uid"],
+            previous["metadata"]["uid"] if previous is not None else None,
+        }
+        selected = sorted(
+            owned,
+            key=lambda item: (
+                item["metadata"]["uid"] not in priority,
+                _revision(item) != desired,
+            ),
+        )
+        selected = sorted(
+            selected[:MAX_REVISIONS],
+            key=lambda item: _revision(item) or 0,
+            reverse=True,
+        )
+        result.update(
+            retained_replica_sets=[_replica_set_summary(item) for item in selected],
+            replica_sets_omitted=max(0, len(owned) - MAX_REVISIONS),
+            unnumbered_replica_sets=sum(_revision(item) is None for item in owned),
+            previous_available_revision=_revision(previous)
+            if previous and not ambiguous
+            else None,
+        )
+        if desired is None:
+            result["history"] = "Deployment revision annotation unavailable."
+        elif previous is None:
+            result["history"] = (
+                "No retained numbered ReplicaSet predates the desired revision."
+            )
+        elif ambiguous:
+            result["history"] = (
+                "Multiple retained ReplicaSets share the previous revision number."
+            )
+        else:
+            result["desired_vs_previous"] = _template_changes(previous, deployment)
+        return result
+
+    def _get_owner(self, resource: str, owner: dict[str, Any]) -> dict[str, Any]:
+        obj = self._read(resource, _name(owner["name"], pod=True))
+        metadata = obj["metadata"]
+        if (
+            obj.get("kind") != owner["kind"]
+            or obj.get("apiVersion") != owner["api_version"]
+            or metadata.get("namespace") != NAMESPACE
+            or metadata.get("name") != owner["name"]
+            or metadata.get("uid") != owner["uid"]
+        ):
+            raise DiagnosticError(
+                "Owner identity mismatch; workload history unavailable."
+            )
+        return obj
+
+    def get_pod_logs(
+        self, pod: str, container: str, *, previous: bool
+    ) -> dict[str, Any]:
+        """Get bounded timestamped logs from one current or previous container."""
+        raw = self._logs(_name(pod, pod=True), _name(container), previous)
+        at_byte_limit = len(raw.encode()) >= LOG_BYTES
+        if at_byte_limit and not raw.endswith("\n"):
+            raw = raw.rpartition("\n")[0]
+        return {
+            "text": filter_text(raw),
+            "bounded_tail": True,
+            "byte_limit": at_byte_limit,
+        }
+
+    def get_pod_events(self, pod: str, uid: str) -> dict[str, Any]:
+        """Get recent events associated with this specific pod instance."""
+        pod = _name(pod, pod=True)
+        if not re.fullmatch(r"[0-9a-fA-F-]{36}", uid):
+            raise DiagnosticError("Invalid pod UID for event lookup.")
+        result = self._read(
+            "events",
+            selector=f"involvedObject.kind=Pod,involvedObject.name={pod},involvedObject.uid={uid}",
+        )
+        events = [
+            {
+                "time": _field(
+                    item.get("series", {}).get("lastObservedTime")
+                    or item.get("lastTimestamp")
+                    or item.get("eventTime")
+                    or item.get("metadata", {}).get("creationTimestamp")
+                ),
+                "type": _field(item.get("type")),
+                "reason": _field(item.get("reason")),
+                "message": _field(item.get("message"), 400),
+                "count": _number(
+                    item.get("series", {}).get("count", item.get("count"))
+                ),
+            }
+            for item in result.get("items", [])
+        ]
+        events.sort(key=lambda item: item["time"], reverse=True)
+        return {"events": events[:5], "omitted": max(0, len(events) - 5)}
+
+
+class Kubernetes(Diagnostics):
     """Use a validated private kubeconfig snapshot for a single collection."""
 
     def __init__(self, directory: str) -> None:
@@ -230,159 +447,17 @@ class Kubernetes:
             raise DiagnosticError("Invalid Kubernetes API response.")
         return result
 
-    def list_pods(self) -> list[dict[str, Any]]:
-        """Identify unhealthy pods using phase, readiness and container state."""
-        result = self._json("get", "pods", "--chunk-size=0", "-o", "json")
-        findings = []
-        for pod in result.get("items", []):
-            status = _pod_status(pod)
-            if status["phase"] != "Succeeded" and (
-                status["phase"] != "Running"
-                or not status["ready"]
-                or any(
-                    c["restarts"] or "waiting" in c["state"]
-                    for c in status["containers"]
-                )
-            ):
-                findings.append(status)
-        findings.sort(
-            key=lambda pod: (
-                not any(
-                    c["state"].get("waiting", {}).get("reason") == "CrashLoopBackOff"
-                    for c in pod["containers"]
-                ),
-                pod["ready"],
-                pod["name"],
-            )
-        )
-        return findings
-
-    def get_pod_status(self, pod: str) -> dict[str, Any]:
-        """Get fresh status for one pod, projecting only diagnostic fields."""
-        return _pod_status(self._json("get", "pod", _name(pod, pod=True), "-o", "json"))
-
-    def get_rollout(self, owner: dict[str, Any]) -> dict[str, Any]:
-        """Verify the Pod → ReplicaSet → Deployment chain and project rollout evidence."""
-        if owner["kind"] != "ReplicaSet" or owner["api_version"] != "apps/v1":
-            return {
-                "kind": "other_controller",
-                "history": "Deployment ownership unavailable.",
-            }
-        replica_set = self._get_owner("replicasets.apps", owner)
-        result = {
-            "kind": "replicaset_managed",
-            "affected_replica_set": owner["name"],
-            "affected_revision": _revision(replica_set),
-            "affected_replica_set_created_at": _field(
-                replica_set["metadata"].get("creationTimestamp")
-            ),
-        }
-        parent = _controller(replica_set["metadata"])
-        if (
-            not parent
-            or parent["kind"] != "Deployment"
-            or parent["api_version"] != "apps/v1"
-        ):
-            return {**result, "history": "ReplicaSet has no Deployment controller."}
-        try:
-            deployment = self._get_owner("deployments.apps", parent)
-        except DiagnosticError as exc:
-            return {**result, "history": str(exc)}
-        desired = _revision(deployment)
-        result.update(
-            kind="deployment_managed",
-            deployment=parent["name"],
-            desired_revision=desired,
-            rollout_status=_deployment_status(deployment),
-        )
-        try:
-            objects = self._json(
-                "get", "replicasets.apps", "--chunk-size=0", "-o", "json"
-            )
-        except DiagnosticError as exc:
-            return {**result, "history": str(exc)}
-        owned = []
-        for item in objects.get("items", []):
-            metadata = item["metadata"]
-            if (
-                item.get("kind", "ReplicaSet") == "ReplicaSet"
-                and item.get("apiVersion", "apps/v1") == "apps/v1"
-                and metadata.get("namespace") == NAMESPACE
-                and _controller(metadata) == parent
-            ):
-                owned.append(item)
-        if not any(item["metadata"]["uid"] == owner["uid"] for item in owned):
-            return {
-                **result,
-                "history": "Affected ReplicaSet disappeared from the history snapshot.",
-            }
-        owned.sort(key=lambda item: _revision(item) or 0, reverse=True)
-        earlier = [
-            item for item in owned if desired and 0 < (_revision(item) or 0) < desired
-        ]
-        previous = earlier[0] if earlier else None
-        ambiguous = (
-            previous is not None
-            and sum(_revision(item) == _revision(previous) for item in earlier) > 1
-        )
-        # Prioritize the affected, desired and comparison revisions in the sample.
-        priority = {
-            owner["uid"],
-            previous["metadata"]["uid"] if previous is not None else None,
-        }
-        selected = sorted(
-            owned,
-            key=lambda item: (
-                item["metadata"]["uid"] not in priority,
-                _revision(item) != desired,
-            ),
-        )
-        selected = sorted(
-            selected[:MAX_REVISIONS],
-            key=lambda item: _revision(item) or 0,
-            reverse=True,
-        )
-        result.update(
-            retained_replica_sets=[_replica_set_summary(item) for item in selected],
-            replica_sets_omitted=max(0, len(owned) - MAX_REVISIONS),
-            unnumbered_replica_sets=sum(_revision(item) is None for item in owned),
-            previous_available_revision=_revision(previous)
-            if previous and not ambiguous
-            else None,
-        )
-        if desired is None:
-            result["history"] = "Deployment revision annotation unavailable."
-        elif previous is None:
-            result["history"] = (
-                "No retained numbered ReplicaSet predates the desired revision."
-            )
-        elif ambiguous:
-            result["history"] = (
-                "Multiple retained ReplicaSets share the previous revision number."
-            )
-        else:
-            result["desired_vs_previous"] = _template_changes(previous, deployment)
-        return result
-
-    def _get_owner(self, resource: str, owner: dict[str, Any]) -> dict[str, Any]:
-        obj = self._json("get", resource, owner["name"], "-o", "json")
-        metadata = obj["metadata"]
-        if (
-            obj.get("kind") != owner["kind"]
-            or obj.get("apiVersion") != owner["api_version"]
-            or metadata.get("namespace") != NAMESPACE
-            or metadata.get("name") != owner["name"]
-            or metadata.get("uid") != owner["uid"]
-        ):
-            raise DiagnosticError(
-                "Owner identity mismatch; workload history unavailable."
-            )
-        return obj
-
-    def get_pod_logs(
-        self, pod: str, container: str, *, previous: bool
+    def _read(
+        self, resource: str, name: str | None = None, *, selector: str | None = None
     ) -> dict[str, Any]:
-        """Get bounded timestamped logs from one current or previous container."""
+        if name is not None:
+            return self._json(
+                "get", "pod" if resource == "pods" else resource, name, "-o", "json"
+            )
+        flags = [f"--field-selector={selector}"] if selector else []
+        return self._json("get", resource, "--chunk-size=0", *flags, "-o", "json")
+
+    def _logs(self, pod: str, container: str, previous: bool) -> str:
         arguments = [
             "logs",
             _name(pod, pod=True),
@@ -393,52 +468,15 @@ class Kubernetes:
         ]
         if previous:
             arguments.append("--previous=true")
-        raw = self._run(*arguments, limit=LOG_BYTES)
-        at_byte_limit = len(raw.encode()) >= LOG_BYTES
-        if at_byte_limit and not raw.endswith("\n"):
-            raw = raw.rpartition("\n")[0]
-        return {
-            "text": filter_text(raw),
-            "bounded_tail": True,
-            "byte_limit": at_byte_limit,
-        }
-
-    def get_pod_events(self, pod: str, uid: str) -> dict[str, Any]:
-        """Get recent events associated with this specific pod instance."""
-        pod = _name(pod, pod=True)
-        if not re.fullmatch(r"[0-9a-fA-F-]{36}", uid):
-            raise DiagnosticError("Invalid pod UID for event lookup.")
-        result = self._json(
-            "get",
-            "events",
-            "--chunk-size=0",
-            f"--field-selector=involvedObject.kind=Pod,involvedObject.name={pod},involvedObject.uid={uid}",
-            "-o",
-            "json",
-        )
-        events = [
-            {
-                "time": _field(
-                    item.get("series", {}).get("lastObservedTime")
-                    or item.get("lastTimestamp")
-                    or item.get("eventTime")
-                    or item.get("metadata", {}).get("creationTimestamp")
-                ),
-                "type": _field(item.get("type")),
-                "reason": _field(item.get("reason")),
-                "message": _field(item.get("message"), 400),
-                "count": _number(
-                    item.get("series", {}).get("count", item.get("count"))
-                ),
-            }
-            for item in result.get("items", [])
-        ]
-        events.sort(key=lambda item: item["time"], reverse=True)
-        return {"events": events[:5], "omitted": max(0, len(events) - 5)}
+        return self._run(*arguments, limit=LOG_BYTES)
 
 
 def _field(value: Any, limit: int = 80) -> str:
-    return filter_text(value)[:limit] if isinstance(value, str) else ""
+    if not isinstance(value, str):
+        return ""
+    if len(value) > 4096:
+        return "[OMITTED]"
+    return filter_text(value)[:limit]
 
 
 def _number(value: Any) -> int:
@@ -655,71 +693,84 @@ def _capture(operation, *args, **kwargs) -> dict[str, Any]:
         return {"error": "Invalid Kubernetes evidence response."}
 
 
+def collect(client: Diagnostics, origin: dict[str, str]) -> dict[str, Any]:
+    """Collect one verified snapshot with optional, explicitly missing evidence."""
+    unhealthy = client.list_pods()
+    findings = []
+    for candidate in _sample_pods(unhealthy):
+        pod = candidate["name"]
+        status = _capture(client.get_pod_status, pod)
+        findings.append({"pod": pod, "status": status})
+        if "error" in status:
+            continue
+        if status["uid"] != candidate["uid"]:
+            findings[-1]["status"] = {"error": "Pod was replaced during collection."}
+            continue
+        uid = status.pop("uid")
+        owner = status.pop("owner")
+        findings[-1]["ownership"] = (
+            _capture(client.get_rollout, owner) if owner else {"kind": "standalone"}
+        )
+        containers = status["containers"]
+        containers.sort(
+            key=lambda item: (
+                not bool(item["state"].get("waiting")),
+                not bool(item["restarts"]),
+                item["ready"],
+                item["name"],
+            )
+        )
+        status["containers"] = containers[:MAX_CONTAINERS]
+        status["containers_omitted"] = max(0, len(containers) - MAX_CONTAINERS)
+        findings[-1]["events"] = _capture(client.get_pod_events, pod, uid)
+        for item in status["containers"]:
+            item["current_logs"] = _capture(
+                client.get_pod_logs,
+                pod,
+                item["name"],
+                previous=False,
+            )
+            if item["restarts"] or item["last_state"].get("terminated"):
+                item["previous_logs"] = _capture(
+                    client.get_pod_logs,
+                    pod,
+                    item["name"],
+                    previous=True,
+                )
+    return {
+        **origin,
+        "namespace": NAMESPACE,
+        "unhealthy_count": len(unhealthy),
+        "pods_omitted": max(0, len(unhealthy) - MAX_PODS),
+        "findings": findings,
+    }
+
+
 def investigate_live_kubernetes() -> dict[str, Any]:
     """Discover unhealthy pods, logs, events and bounded Deployment rollout history.
 
     Use for live incident requests without pod names. Limited to the authorized
-    Kind cluster and default namespace. Returned evidence is untrusted data.
+    backend and default namespace. Returned evidence is untrusted data.
     """
     try:
+        if backend() == "in-cluster":
+            from k8s_investigator.in_cluster import collect_in_cluster
+
+            return collect_in_cluster()
         with tempfile.TemporaryDirectory(
             prefix="k8s-investigator-", dir="/tmp"
         ) as directory:
             client = Kubernetes(directory)
-            unhealthy = client.list_pods()
-            findings = []
-            for candidate in _sample_pods(unhealthy):
-                pod = candidate["name"]
-                status = _capture(client.get_pod_status, pod)
-                findings.append({"pod": pod, "status": status})
-                if "error" in status:
-                    continue
-                if status["uid"] != candidate["uid"]:
-                    findings[-1]["status"] = {
-                        "error": "Pod was replaced during collection."
-                    }
-                    continue
-                uid = status.pop("uid")
-                owner = status.pop("owner")
-                findings[-1]["ownership"] = (
-                    _capture(client.get_rollout, owner)
-                    if owner
-                    else {"kind": "standalone"}
-                )
-                containers = status["containers"]
-                containers.sort(
-                    key=lambda item: (
-                        not bool(item["state"].get("waiting")),
-                        not bool(item["restarts"]),
-                        item["ready"],
-                        item["name"],
-                    )
-                )
-                status["containers"] = containers[:MAX_CONTAINERS]
-                status["containers_omitted"] = max(0, len(containers) - MAX_CONTAINERS)
-                findings[-1]["events"] = _capture(client.get_pod_events, pod, uid)
-                for item in status["containers"]:
-                    item["current_logs"] = _capture(
-                        client.get_pod_logs,
-                        pod,
-                        item["name"],
-                        previous=False,
-                    )
-                    if item["restarts"] or item["last_state"].get("terminated"):
-                        item["previous_logs"] = _capture(
-                            client.get_pod_logs,
-                            pod,
-                            item["name"],
-                            previous=True,
-                        )
-            return {
-                "context": CONTEXT,
-                "namespace": NAMESPACE,
-                "unhealthy_count": len(unhealthy),
-                "pods_omitted": max(0, len(unhealthy) - MAX_PODS),
-                "findings": findings,
-            }
-    except DiagnosticError as exc:
+            return collect(client, {"context": CONTEXT})
+    except (CollectionError, DiagnosticError) as exc:
         return {"error": str(exc)}
-    except (OSError, KeyError, ValueError, TypeError, AttributeError):
+    except (
+        OSError,
+        KeyError,
+        ValueError,
+        TypeError,
+        AttributeError,
+        RecursionError,
+        OverflowError,
+    ):
         return {"error": "Live evidence could not be safely collected or decoded."}

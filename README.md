@@ -1,6 +1,6 @@
 # Kubernetes AI Agent
 
-The Google ADK agent investigates unhealthy workloads in the local Kind cluster and analyzes historical files in `evidence/` or diagnostics pasted into a request. It uses `gemini-3.8-flash` with the existing Gemini Enterprise configuration and ADC.
+The Google ADK agent investigates unhealthy workloads through a trusted Kubernetes backend and analyzes historical files in `evidence/` or diagnostics pasted into a request. It uses `gemini-3.8-flash` with the existing Gemini Enterprise configuration and ADC.
 
 - Live request example — “Investigate unhealthy workloads in the live Kind cluster.”
 - Historical request example — “Investigate evidence/crashloop-vs.log.”
@@ -8,6 +8,10 @@ The Google ADK agent investigates unhealthy workloads in the local Kind cluster 
 For a live request, the agent selects a read-only tool that discovers unhealthy pods and collects selected status, events, and current and previous logs. For verified Deployment owners it also collects rollout status and retained ReplicaSet revisions, and compares images and startup-field changes. The report identifies affected resources, cites observations, distinguishes hypotheses from facts, recommends operator actions and describes uncertainty.
 
 See the [walkthrough](docs/walkthrough.md) for restricted Kubernetes access, local server startup, acceptance testing, automatic private report and completion metadata capture under `reports/raw/`, and validation results. The acceptance command returns a failure status for incomplete investigations and preserves available report text and diagnostics. The [integration plan](docs/live_kubernetes_integration_plan.md) documents the milestone scope.
+
+## Kubernetes diagnostic backend
+
+Set `K8S_AGENT_BACKEND` in trusted application configuration. Unset or `kind` uses the existing restricted local KIND kubeconfig and loopback API. `in-cluster` requires the approved Pod identity, fixed internal HTTPS Service and rotating projected credentials. Invalid modes fail live diagnostics without fallback. See [in-cluster diagnostics](docs/in_cluster_diagnostics.md) for the projection contract, bounds, evidence provenance and operator acceptance.
 
 ## Local evidence tools
 
@@ -27,7 +31,7 @@ uv pip check
 git diff --check
 ```
 
-By default ADK starts `python -I -m k8s_investigator.mcp_server` with the current interpreter during tool discovery. The worker uses STDIO for MCP and stderr for logs. It receives the SDK's default environment allowlist with no added credentials. It runs as the local user. The existing reader enforces confinement to `evidence/`, rejects symlinks and binary data, limits reads to 12,000 bytes and 250 lines, and filters sensitive text.
+By default ADK starts `python -I -m k8s_investigator.mcp_server` with the current interpreter during tool discovery. The worker uses STDIO for MCP and stderr for logs. It receives the SDK's default environment allowlist and any explicitly selected valid backend name, with no added credentials. It runs as the local user. The existing reader enforces confinement to `evidence/`, rejects symlinks and binary data, limits reads to 12,000 bytes and 250 lines, and filters sensitive text.
 
 The agent keeps the structured diagnostic dictionary in model history and evaluation traces, avoiding duplicate MCP text. Existing tool and model budgets apply. FastAPI closes the shared investigation and A2A Runner on shutdown. Standalone callers should use `async with Runner(...)` and `run_async` so the toolset closes its worker on the same event loop.
 

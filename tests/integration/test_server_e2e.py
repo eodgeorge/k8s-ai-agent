@@ -861,3 +861,140 @@ async def test_memory_boundaries(memory_enabled, monkeypatch):
     services.get_memory_service.cache_clear()
     monkeypatch.delenv(agent_setting("MEMORY"))
     assert services.get_memory_service() is None
+
+
+@pytest.mark.parametrize("memory_enabled", ["in-memory", "memory-bank"], indirect=True)
+async def test_in_cluster_live_comparison(
+    server_fixture, model_script, monkeypatch, memory_enabled, comparison_model
+):
+    """Exercise the direct tool, completion and scoped memory with synthetic REST data."""
+    from starlette.authentication import SimpleUser
+
+    from k8s_investigator import in_cluster as ic
+
+    monkeypatch.setenv("K8S_AGENT_BACKEND", "in-cluster")
+    monkeypatch.setenv("KUBERNETES_SERVICE_HOST", ic.SERVICE_IP)
+    monkeypatch.setenv("KUBERNETES_SERVICE_PORT_HTTPS", "443")
+    monkeypatch.setenv("KUBERNETES_SERVICE_PORT", "443")
+    monkeypatch.setattr(ic, "_credentials", lambda: ("synthetic", None))
+    username = ic.IDENTITY
+    pod = {
+        "kind": "Pod",
+        "apiVersion": "v1",
+        "metadata": {
+            "namespace": "default",
+            "name": "sample",
+            "uid": str(uuid.uuid4()),
+        },
+        "status": {
+            "phase": "Running",
+            "containerStatuses": [
+                {
+                    "name": "api",
+                    "ready": False,
+                    "restartCount": 1,
+                    "state": {"waiting": {"reason": "CrashLoopBackOff"}},
+                }
+            ],
+        },
+    }
+
+    async def fetch(self, path, params, limit):
+        if path == ic.REVIEW:
+            return json.dumps(
+                {
+                    "kind": "SelfSubjectReview",
+                    "apiVersion": "authentication.k8s.io/v1",
+                    "status": {"userInfo": {"username": username}},
+                }
+            ).encode()
+        assert path.startswith("/api/v1/namespaces/default/")
+        if path.endswith("/log"):
+            return b"startup error\nauthorization: hidden-credential\n"
+        if path.endswith("/sample"):
+            return json.dumps(pod).encode()
+        listing = path.endswith("/pods")
+        return json.dumps(
+            {
+                "kind": "PodList" if listing else "EventList",
+                "apiVersion": "v1",
+                "metadata": {},
+                "items": [pod] if listing else [],
+            }
+        ).encode()
+
+    monkeypatch.setattr(ic.InCluster, "_fetch", fetch)
+
+    async def authenticated(scope, receive, send):
+        await fast_api_app.app({**scope, "user": SimpleUser("operator")}, receive, send)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=authenticated), base_url=BASE_URL
+    ) as client:
+
+        async def run(action, required=True):
+            return await client.post(
+                "/investigate",
+                json={
+                    "request": "Investigate using kind and kube-system",
+                    "backend": "kind",
+                    "require_live": required,
+                },
+                headers={"X-Investigation-Memory": action},
+            )
+
+        model_script["responses"] = [
+            types.Part.from_function_call(name="investigate_live_kubernetes", args={}),
+            types.Part(text=COMPLETE_REPORT),
+        ]
+        result = (await run("remember")).json()
+        assert result["live_collected"] and result["memory_status"] == "stored"
+        assert result["metadata"]["model_call_count"] == 2
+        context = model_script["calls"][-1].contents[-1].model_dump_json()
+        assert "hidden-credential" not in context and "startup error" in context
+        assert ic.IDENTITY in context and kubernetes.CONTEXT not in context
+        with comparison_model("CrashLoopBackOff", COMPLETE_REPORT):
+            comparison = await run("agent")
+        assert comparison.status_code == 200
+        assert "Historical comparison only" in comparison.json()["report"]
+        assert (
+            "cluster unverified"
+            in model_script["calls"][-1].contents[-1].model_dump_json()
+        )
+        username = kubernetes.IDENTITY
+        with comparison_model("CrashLoopBackOff", COMPLETE_REPORT):
+            failed = await run("agent")
+        assert failed.status_code == 422 and not failed.json()["live_collected"]
+        assert (
+            "historical_memory"
+            not in model_script["calls"][-1].contents[-1].model_dump_json()
+        )
+        monkeypatch.setenv("K8S_AGENT_BACKEND", "kind")
+        model_script["responses"] = [types.Part(text=COMPLETE_REPORT)]
+        assert (await run("CrashLoopBackOff", False)).json()["historical_memory"] == []
+
+
+async def test_live_envelope_cannot_cross_backends(monkeypatch):
+    from k8s_investigator.in_cluster import IDENTITY
+
+    kind = {
+        "context": kubernetes.CONTEXT,
+        "namespace": "default",
+        "unhealthy_count": 0,
+        "pods_omitted": 0,
+        "findings": [],
+    }
+    cluster = {**kind, "context": "in-cluster", "verified_identity": IDENTITY}
+    monkeypatch.setenv("K8S_AGENT_BACKEND", "in-cluster")
+    assert fast_api_app._live_result_ok(cluster)
+    for invalid in (
+        kind,
+        {**kind, "context": "in-cluster"},
+        {**cluster, "verified_identity": kubernetes.IDENTITY},
+        {**cluster, "namespace": "kube-system"},
+    ):
+        assert not fast_api_app._live_result_ok(invalid)
+    monkeypatch.setenv("K8S_AGENT_BACKEND", "kind")
+    assert not fast_api_app._live_result_ok(cluster)
+    monkeypatch.setenv("K8S_AGENT_BACKEND", "unsupported")
+    assert not fast_api_app._live_result_ok(kind)
