@@ -139,9 +139,13 @@ async def test_reader_budget_and_shutdown(model_script, monkeypatch, transport) 
     processes = []
     open_process = anyio.open_process
     monkeypatch.setenv("GOOGLE_API_KEY", "synthetic-marker")
+    monkeypatch.setenv("K8S_AGENT_BACKEND", "in-cluster")
+    monkeypatch.setenv("KUBERNETES_SERVICE_HOST", "10.90.1.1")
 
     async def track_worker(*args, **kwargs):
         assert "GOOGLE_API_KEY" not in kwargs["env"]
+        assert kwargs["env"]["K8S_AGENT_BACKEND"] == "in-cluster"
+        assert "KUBERNETES_SERVICE_HOST" not in kwargs["env"]
         process = await open_process(*args, **kwargs)
         processes.append(process)
         return process

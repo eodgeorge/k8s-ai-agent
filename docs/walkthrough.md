@@ -2,6 +2,8 @@
 
 The same ADK agent handles live incident requests, historical evidence files and pasted diagnostics. It retains the existing Gemini Enterprise model and ADC. The local FastAPI server adds `POST /investigate` for a fresh one-shot session and a final-only report. The ADK web, streaming and A2A routes remain available. Keep this developer server on loopback.
 
+This walkthrough covers the default KIND backend. For Pod execution use the [in-cluster contract](in_cluster_diagnostics.md).
+
 ## How collection works
 
 The model receives the operator's request and chooses the bundled live tool or an evidence-file tool. Live discovery checks namespace pod phase, readiness, waiting states and restarts. It prioritizes crash loops and samples one standalone and one ReplicaSet-backed unhealthy pod when both are present. It refreshes status for up to two pods and includes details for up to two containers per pod. It captures up to five recent events per pod using the pod UID, current logs and previous logs when status indicates a previous instance. Logs use a 25-line tail and a 1,800-byte cap per stream. The agent reports the sample limits, read failures and missing evidence. It distinguishes the synthetic database connection symptom from verified database availability.

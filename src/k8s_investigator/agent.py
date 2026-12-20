@@ -76,6 +76,9 @@ For a live investigation request, select investigate_live_kubernetes without ask
 for pod names, logs or files. One collection discovers unhealthy pods and fetches
 selected status, current/previous logs and events. Use the returned evidence to
 write the report directly. Report partial results, collection errors and bounds.
+An in-cluster context identifies the collection mode. The API verifies the
+ServiceAccount, not a cluster name. Never infer a cluster from an operator label
+or assume historical evidence came from the current cluster.
 For verified Deployment rollouts,
 describe desired, affected and previous available revisions separately, including
 old and new ReplicaSets that coexist. Correlate image and startup-field changes
@@ -289,11 +292,16 @@ def evidence_toolset() -> McpToolset:
     """Select one reader per agent and let the Runner own its connection."""
     endpoint = http_endpoint()
     if endpoint is None:
+        # Live reads run in this ADK process. Forward only a recognized mode
+        # to the historical worker, never API coordinates or credentials.
+        mode = os.getenv("K8S_AGENT_BACKEND")
         params = StdioConnectionParams(
             server_params=StdioServerParameters(
                 command=sys.executable,
                 args=["-I", "-m", "k8s_investigator.mcp_server"],
-                env={},
+                env={"K8S_AGENT_BACKEND": mode}
+                if mode in ("kind", "in-cluster")
+                else {},
             ),
             timeout=30,
         )

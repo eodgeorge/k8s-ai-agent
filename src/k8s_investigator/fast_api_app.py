@@ -98,7 +98,25 @@ class InvestigationRequest(BaseModel):
 
 def _live_result_ok(result: dict[str, Any]) -> bool:
     """Validate the collector's successful envelope, including a zero-pod result."""
-    from k8s_investigator.kubernetes import CONTEXT, MAX_PODS, NAMESPACE
+    from k8s_investigator.kubernetes import (
+        CONTEXT,
+        MAX_PODS,
+        NAMESPACE,
+        CollectionError,
+        backend,
+    )
+
+    try:
+        mode = backend()
+    except CollectionError:
+        return False
+    if mode == "in-cluster":
+        from k8s_investigator.in_cluster import IDENTITY
+
+        if result.get("context") != mode or result.get("verified_identity") != IDENTITY:
+            return False
+    elif result.get("context") != CONTEXT or "verified_identity" in result:
+        return False
 
     count, omitted, findings = (
         result.get("unhealthy_count"),
@@ -107,7 +125,6 @@ def _live_result_ok(result: dict[str, Any]) -> bool:
     )
     return (
         "error" not in result
-        and result.get("context") == CONTEXT
         and result.get("namespace") == NAMESPACE
         and type(count) is int
         and count >= 0
