@@ -5,7 +5,7 @@
 [CI](../.github/workflows/ci.yml) runs on branch pushes and pull requests. Both jobs use disposable Ubuntu runners, read-only contents access and checkout without persisted credentials. PR code runs here with no cloud identity.
 
 - `validate` uses Python 3.12, uv 0.13.10 and the locked extras. It checks lock consistency, installed dependencies, lint, formatting, typing and spelling. The offline suite uses mocked Gemini and Kubernetes responses and real STDIO MCP processes. Package installation requires network access.
-- `container` builds the existing Dockerfile from committed inputs and checks the FastAPI schema for `POST /investigate` with external networking disabled. It makes no investigation request. To repeat locally, run `bash scripts/ci_container.sh` from the repository root. This checks HEAD, excluding uncommitted Docker inputs.
+- `container` runs `bash scripts/ci_container.sh` against committed image inputs. It checks the build allowlist, restricted startup, FastAPI schema, ADK discovery, A2A version, both MCP transports, synthetic credential rotation and graceful shutdown without external runtime networking or inference. Use [the worktree option](container.md) for local image changes.
 
 Use the [local commands](../README.md#local-evidence-tools) and validate workflows with `actionlint .github/workflows/*.yml`. Keep human approval on protected main. Require the CI jobs after successful runs and keep the advisory job optional.
 

@@ -18,7 +18,7 @@ Use the approved [dev overlay](../deployment/kubernetes/overlays/dev/). Before e
 | API-authenticated username | `system:serviceaccount:ai-proj-k8s-dev:ai-proj-k8s-dev-investigator` |
 | Diagnostic namespace | `default` |
 
-Use this **Pod spec fragment** only when the application Deployment is reviewed. It describes the volume contract and creates no objects by itself. Merge the mount into the application container. Keep the entire projection read-only and omit `subPath` so kubelet rotation works. Use an appropriate Pod security context for the runtime UID or a dedicated filesystem group. Verify both files are readable by the intended process, owned by root or its UID and have no group write, group execute or other permissions.
+Use this **Pod spec fragment** only when the application Deployment is reviewed. It describes the volume contract and creates no objects by itself. Merge the mount into the application container. Keep the entire projection read-only and omit `subPath` so kubelet rotation works. Use the [container security settings](container.md) with `runAsUser`, `runAsGroup` and Pod `fsGroup` set to 10001. Verify both files are readable by the intended process, owned by root or its UID and have no group write, group execute or other permissions.
 
 ```yaml
 volumes:
