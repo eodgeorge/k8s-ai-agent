@@ -1,0 +1,17 @@
+# Only named build inputs. Never allow an entire source directory.
+**
+!Dockerfile
+!pyproject.toml
+!uv.lock
+!src/k8s_investigator/__init__.py
+!src/k8s_investigator/agent.py
+!src/k8s_investigator/app_utils/a2a.py
+!src/k8s_investigator/app_utils/services.py
+!src/k8s_investigator/evidence.py
+!src/k8s_investigator/fast_api_app.py
+!src/k8s_investigator/in_cluster.py
+!src/k8s_investigator/investigation_memory.py
+!src/k8s_investigator/kubernetes.py
+!src/k8s_investigator/mcp_config.py
+!src/k8s_investigator/mcp_server.py
+!src/k8s_investigator/tools.py

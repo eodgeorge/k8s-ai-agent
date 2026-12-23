@@ -13,6 +13,8 @@ See the [walkthrough](docs/walkthrough.md) for restricted Kubernetes access, loc
 
 Set `K8S_AGENT_BACKEND` in trusted application configuration. Unset or `kind` uses the existing restricted local KIND kubeconfig and loopback API. `in-cluster` requires the approved Pod identity, fixed internal HTTPS Service and rotating projected credentials. Invalid modes fail live diagnostics without fallback. See [in-cluster diagnostics](docs/in_cluster_diagnostics.md) for the projection contract, bounds, evidence provenance and operator acceptance.
 
+See the [hardened container guide](docs/container.md) for offline validation, image versioning and runtime mounts.
+
 ## Local evidence tools
 
 ADK calls `list_evidence_files` and `investigate_live_kubernetes` directly. It discovers only `read_evidence_file(filename: str)` through a local MCP toolset. The ADK `mcp` extra supplies the SDK. Install the project from the lockfile so the isolated worker can import it.
