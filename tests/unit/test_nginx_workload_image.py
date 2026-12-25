@@ -2,6 +2,7 @@
 
 import os
 import re
+import shutil
 import stat
 import subprocess
 from pathlib import Path
@@ -158,11 +159,39 @@ def test_validation_script_rejects_unknown_arguments() -> None:
     assert "Usage:" in result.stderr
 
 
-def _install_fake_docker(tmp_path: Path, scenario: str) -> tuple[Path, Path]:
-    """Install a fake docker CLI recording calls and simulating acceptance outcomes."""
+def _init_temp_git_repo(tmp_path: Path) -> tuple[Path, str]:
+    """Create an isolated clean Git repository containing only the workload image inputs."""
+    repo = tmp_path / "repo"
+    target_dir = repo / "deployment/kubernetes/workloads/nginx-rollout/image"
+    target_dir.mkdir(parents=True)
+    shutil.copy2(DOCKERFILE, target_dir / "Dockerfile")
+    shutil.copy2(DOCKERIGNORE, target_dir / ".dockerignore")
+
+    git_env = os.environ.copy()
+    git_env["GIT_AUTHOR_NAME"] = "Test User"
+    git_env["GIT_AUTHOR_EMAIL"] = "test@example.invalid"
+    git_env["GIT_COMMITTER_NAME"] = "Test User"
+    git_env["GIT_COMMITTER_EMAIL"] = "test@example.invalid"
+
+    for args in (
+        ["git", "init", "-q"],
+        ["git", "add", "deployment/kubernetes/workloads/nginx-rollout/image"],
+        ["git", "commit", "-q", "-m", "Add workload image inputs"],
+    ):
+        subprocess.run(args, cwd=repo, env=git_env, check=True)
+
+    head_sha = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=repo, text=True
+    ).strip()
+    return repo, head_sha
+
+
+def _install_fake_docker(tmp_path: Path, scenario: str) -> tuple[Path, Path, Path]:
+    """Install a fake docker CLI recording calls and reproducing build VCS_REF."""
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     log_file = tmp_path / "docker-calls.log"
+    vcs_ref_file = tmp_path / "vcs-ref"
     docker_shim = bin_dir / "docker"
     docker_shim.write_text(
         """#!/usr/bin/env bash
@@ -175,8 +204,20 @@ shift || true
 case "$cmd" in
     build)
         dest=""
+        expect_build_arg=0
         for arg in "$@"; do
+            if [[ $expect_build_arg -eq 1 ]]; then
+                if [[ "$arg" == VCS_REF=* ]]; then
+                    printf '%s' "${arg#VCS_REF=}" > "$FAKE_DOCKER_VCS_REF_FILE"
+                fi
+                expect_build_arg=0
+                continue
+            fi
             case "$arg" in
+                --build-arg) expect_build_arg=1 ;;
+                --build-arg=VCS_REF=*)
+                    printf '%s' "${arg#--build-arg=VCS_REF=}" > "$FAKE_DOCKER_VCS_REF_FILE"
+                    ;;
                 type=local,dest=*) dest="${arg#type=local,dest=}" ;;
             esac
         done
@@ -197,7 +238,14 @@ case "$cmd" in
             if [[ "$fmt" == "{{.Id}}" ]]; then
                 echo "sha256:1111111111111111111111111111111111111111111111111111111111111111"
             else
-                rev="$(git rev-parse HEAD)-worktree"
+                if [[ ! -s "$FAKE_DOCKER_VCS_REF_FILE" ]]; then
+                    echo "Fake docker did not capture VCS_REF during build" >&2
+                    exit 1
+                fi
+                rev="$(cat "$FAKE_DOCKER_VCS_REF_FILE")"
+                if [[ "$scenario" == "bad_revision_label" ]]; then
+                    rev="${rev}-mismatch"
+                fi
                 user="101:101"
                 if [[ "$scenario" == "bad_user_meta" ]]; then user="0:0"; fi
                 echo "linux/amd64|${user}|/docker-entrypoint.sh;|nginx;-g;daemon off;;|8080/tcp;|https://github.com/eodgeorge/k8s-ai-agent|${rev}|sha256:68069c02fe0c6c463c156022a2f082488504adef547c2423e94e01e1d92646fd"
@@ -302,33 +350,43 @@ esac
         encoding="utf-8",
     )
     docker_shim.chmod(docker_shim.stat().st_mode | stat.S_IXUSR)
-    return bin_dir, log_file
+    return bin_dir, log_file, vcs_ref_file
 
 
 def _run_with_fake_docker(
-    tmp_path: Path, scenario: str
-) -> tuple[subprocess.CompletedProcess[str], str]:
-    bin_dir, log_file = _install_fake_docker(tmp_path, scenario)
+    tmp_path: Path,
+    scenario: str,
+    *,
+    cwd: Path,
+    mode_args: tuple[str, ...] = ("--worktree",),
+) -> tuple[subprocess.CompletedProcess[str], str, str]:
+    bin_dir, log_file, vcs_ref_file = _install_fake_docker(tmp_path, scenario)
     env = os.environ.copy()
     env["PATH"] = f"{bin_dir}:{env['PATH']}"
     env["FAKE_DOCKER_LOG"] = str(log_file)
     env["FAKE_DOCKER_SCENARIO"] = scenario
+    env["FAKE_DOCKER_VCS_REF_FILE"] = str(vcs_ref_file)
     result = subprocess.run(
-        ["bash", str(VALIDATION_SCRIPT), "--worktree"],
-        cwd=REPO_ROOT,
+        ["bash", str(VALIDATION_SCRIPT), *mode_args],
+        cwd=cwd,
         env=env,
         capture_output=True,
         text=True,
         check=False,
     )
     calls = log_file.read_text(encoding="utf-8") if log_file.exists() else ""
-    return result, calls
+    recorded_vcs_ref = (
+        vcs_ref_file.read_text(encoding="utf-8") if vcs_ref_file.exists() else ""
+    )
+    return result, calls, recorded_vcs_ref
 
 
 def test_validation_script_happy_path_and_cleanup(tmp_path: Path) -> None:
     """Both scenarios reuse the built image ID and clean up only disposable targets."""
-    result, calls = _run_with_fake_docker(tmp_path, "happy")
+    repo, head_sha = _init_temp_git_repo(tmp_path)
+    result, calls, recorded_vcs_ref = _run_with_fake_docker(tmp_path, "happy", cwd=repo)
     assert result.returncode == 0, result.stderr
+    assert recorded_vcs_ref == head_sha
     assert "Healthy scenario passed" in result.stdout
     assert "Controlled failure scenario passed" in result.stdout
 
@@ -356,10 +414,48 @@ def test_validation_script_happy_path_and_cleanup(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
+    ("mode_args", "mutation", "expect_worktree_suffix"),
+    [
+        ((), "clean", False),
+        (("--worktree",), "clean", False),
+        (("--worktree",), "modified", True),
+        (("--worktree",), "untracked", True),
+        ((), "modified", False),
+    ],
+)
+def test_validation_script_vcs_ref_contract(
+    tmp_path: Path,
+    mode_args: tuple[str, ...],
+    mutation: str,
+    expect_worktree_suffix: bool,
+) -> None:
+    """Pass exact HEAD for clean or archived inputs and -worktree for dirty worktrees."""
+    repo, head_sha = _init_temp_git_repo(tmp_path)
+    image_dir = repo / "deployment/kubernetes/workloads/nginx-rollout/image"
+    if mutation == "modified":
+        dockerfile = image_dir / "Dockerfile"
+        dockerfile.write_text(
+            dockerfile.read_text(encoding="utf-8") + "\n# local edit\n",
+            encoding="utf-8",
+        )
+    elif mutation == "untracked":
+        (image_dir / "local-note.txt").write_text("untracked\n", encoding="utf-8")
+
+    expected_vcs_ref = f"{head_sha}-worktree" if expect_worktree_suffix else head_sha
+    result, calls, recorded_vcs_ref = _run_with_fake_docker(
+        tmp_path, "happy", cwd=repo, mode_args=mode_args
+    )
+    assert result.returncode == 0, result.stderr
+    assert recorded_vcs_ref == expected_vcs_ref
+    assert f"--build-arg VCS_REF={expected_vcs_ref}" in calls
+
+
+@pytest.mark.parametrize(
     ("scenario", "expected_message"),
     [
         ("ignore_leak", ".env"),
         ("bad_user_meta", "Unexpected image USER: 0:0"),
+        ("bad_revision_label", "Unexpected OCI revision label"),
         ("healthy_bad_uid", "Unexpected effective UID:GID"),
         ("healthy_bad_exit", "Unexpected healthy container shutdown state: 137|false"),
         ("fail_exit_2", "Unexpected controlled failure result"),
@@ -371,7 +467,8 @@ def test_validation_script_rejects_failures(
     tmp_path: Path, scenario: str, expected_message: str
 ) -> None:
     """Reject build-context leaks, bad metadata, wrong errors and unexpected exits."""
-    result, calls = _run_with_fake_docker(tmp_path, scenario)
+    repo, _ = _init_temp_git_repo(tmp_path)
+    result, calls, _ = _run_with_fake_docker(tmp_path, scenario, cwd=repo)
     assert result.returncode != 0
     assert expected_message in result.stdout + result.stderr
     assert "image rm ai-proj-k8s-nginx:ci-" in calls or scenario == "ignore_leak"
