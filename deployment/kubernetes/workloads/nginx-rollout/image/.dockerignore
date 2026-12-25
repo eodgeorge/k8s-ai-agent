@@ -1,0 +1,3 @@
+# Deny all build inputs; this image requires no local files, application code or credentials.
+**
+!Dockerfile
