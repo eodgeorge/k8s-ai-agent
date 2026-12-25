@@ -1,0 +1,19 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namePrefix: ai-proj-k8s-dev-
+namespace: default
+resources:
+  - ../../base
+images:
+  - name: ai-proj-k8s-nginx
+    newName: europe-west2-docker.pkg.dev/agent-k8s-management-516108/ai-proj-k8s-dev-registry/ai-proj-k8s-nginx
+    digest: sha256:b0c4499f9ab59357ab9f18bfcec720dd99be1d54dbcbb9c901fb701f329d79f9
+labels:
+  - pairs:
+      app.kubernetes.io/name: nginx-rollout
+      app.kubernetes.io/instance: ai-proj-k8s-dev-nginx-rollout
+      app.kubernetes.io/component: diagnostic-workload
+      app.kubernetes.io/managed-by: kustomize
+      project: ai-proj
+      environment: dev
+    includeTemplates: true
