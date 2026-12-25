@@ -33,9 +33,11 @@ jobs:
           .venv/bin/ruff check src scripts tests
           .venv/bin/ruff format --check src scripts tests
           .venv/bin/ty check src scripts tests
-          .venv/bin/codespell README.md GEMINI.md .agents-cli-spec.md docs src scripts infra/kubernetes tests/integration tests/unit .github/workflows
+          .venv/bin/codespell README.md GEMINI.md .agents-cli-spec.md docs src scripts infra/kubernetes tests/deployment tests/integration tests/unit .github/workflows
       - name: Offline regression suite including STDIO MCP
         run: .venv/bin/python -m pytest -q tests/unit tests/integration
+      - name: Offline deployment manifest tests
+        run: .venv/bin/python -m pytest -q tests/deployment
 
   container:
     runs-on: ubuntu-24.04

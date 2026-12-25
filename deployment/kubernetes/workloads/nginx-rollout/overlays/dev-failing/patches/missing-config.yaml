@@ -1,0 +1,15 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nginx-rollout
+spec:
+  template:
+    spec:
+      containers:
+        - name: nginx
+          args:
+            - nginx
+            - -g
+            - "daemon off;"
+            - -c
+            - /etc/nginx/ai-proj-nginx-rollout-missing.conf
