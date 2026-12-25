@@ -2,10 +2,11 @@
 
 ## Independent CI
 
-[CI](../.github/workflows/ci.yml) runs on branch pushes and pull requests. Both jobs use disposable Ubuntu runners, read-only contents access and checkout without persisted credentials. PR code runs here with no cloud identity.
+[CI](../.github/workflows/ci.yml) runs on branch pushes and pull requests. All jobs use disposable Ubuntu runners, read-only contents access and checkout without persisted credentials. PR code runs here with no cloud identity.
 
 - `validate` uses Python 3.12, uv 0.13.10 and the locked extras. It checks lock consistency, installed dependencies, lint, formatting, typing and spelling. The offline suite uses mocked Gemini and Kubernetes responses and real STDIO MCP processes. Package installation requires network access.
 - `container` runs `bash scripts/ci_container.sh` against committed image inputs. It checks the build allowlist, restricted startup, FastAPI schema, ADK discovery, A2A version, both MCP transports, synthetic credential rotation and graceful shutdown without external runtime networking or inference. Use [the worktree option](container.md) for local image changes.
+- `nginx-workload` runs `bash scripts/ci_nginx_workload.sh` against committed inputs for the [hardened NGINX diagnostic workload image](nginx_workload_image.md). It checks the workload `.dockerignore` allowlist, `linux/amd64` metadata, restricted healthy startup with graceful `SIGQUIT` shutdown and the controlled missing-configuration failure scenario against the same built image ID.
 
 Use the [local commands](../README.md#local-evidence-tools) and validate workflows with `actionlint .github/workflows/*.yml`. Keep human approval on protected main. Require the CI jobs after successful runs and keep the advisory job optional.
 

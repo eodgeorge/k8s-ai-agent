@@ -46,3 +46,13 @@ jobs:
           persist-credentials: false
       - name: Build and check startup without external networking
         run: bash scripts/ci_container.sh
+
+  nginx-workload:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Build and validate hardened NGINX workload image
+        run: bash scripts/ci_nginx_workload.sh
