@@ -165,7 +165,7 @@ def memory_user(request: Request) -> str | None:
         principal = request.scope.get("user")
         if principal and principal.is_authenticated is True:
             identity = principal.identity
-            if isinstance(identity, str) and identity.strip() and len(identity) <= 256:
+            if isinstance(identity, str) and identity.strip() and len(identity) <= 512:
                 digest = hashlib.sha256(identity.encode()).hexdigest()
                 # Preserve existing KIND keys and isolate the in-cluster scope.
                 return f"in-cluster-{digest}" if backend() == "in-cluster" else digest

@@ -1811,8 +1811,10 @@ dependencies = [
     { name = "fastapi" },
     { name = "gcsfs" },
     { name = "google-adk", extra = ["bigquery-analytics", "gcp", "mcp", "otel-gcp"] },
+    { name = "google-auth" },
     { name = "google-cloud-logging" },
     { name = "opentelemetry-resourcedetector-gcp" },
+    { name = "requests" },
 ]
 
 [package.optional-dependencies]
@@ -1824,6 +1826,9 @@ lint = [
     { name = "codespell" },
     { name = "ruff" },
     { name = "ty" },
+]
+operator = [
+    { name = "google-auth-oauthlib" },
 ]
 
 [package.dev-dependencies]
@@ -1842,13 +1847,16 @@ requires-dist = [
     { name = "gcsfs", specifier = ">=2026.10.0" },
     { name = "google-adk", extras = ["bigquery-analytics", "gcp", "mcp", "otel-gcp"], specifier = ">=2.12.0,<3.0.0" },
     { name = "google-adk", extras = ["eval"], marker = "extra == 'eval'", specifier = ">=2.12.0,<3.0.0" },
+    { name = "google-auth", specifier = ">=2.63.0,<3.0.0" },
+    { name = "google-auth-oauthlib", marker = "extra == 'operator'", specifier = ">=1.5.0,<2.0.0" },
     { name = "google-cloud-aiplatform", extras = ["evaluation"], marker = "extra == 'eval'", specifier = ">=2.2.0,<3.0.0" },
     { name = "google-cloud-logging", specifier = ">=3.12.0,<4.0.0" },
     { name = "opentelemetry-resourcedetector-gcp", specifier = "<=1.12.0a0" },
+    { name = "requests", specifier = ">=2.34.0,<3.0.0" },
     { name = "ruff", marker = "extra == 'lint'", specifier = ">=0.4.6,<1.0.0" },
     { name = "ty", marker = "extra == 'lint'", specifier = ">=0.0.1a0" },
 ]
-provides-extras = ["eval", "lint"]
+provides-extras = ["operator", "eval", "lint"]
 
 [package.metadata.requires-dev]
 dev = [

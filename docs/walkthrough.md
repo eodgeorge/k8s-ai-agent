@@ -137,6 +137,8 @@ The tests include wrong owner UIDs, unavailable ReplicaSet history, redacted sta
 
 ## First live acceptance and report correction
 
+This procedure is for local KIND. For GKE use the [authenticated operator workflow](operator_authentication.md).
+
 The operator confirmed discovery of both unhealthy workloads and rollout history. The original capture in `reports/raw/live-20261205.r7p68owp/` contains a 177-word report with two of the six required sections. The API returned HTTP 200 and the acceptance command returned exit 1. The original capture remains unchanged. The finish reason was unavailable, so the evidence neither confirms token exhaustion nor establishes another model-side cause.
 
 The previous endpoint accepted any final text and discarded failure response bodies in the client. The corrected endpoint uses ADK 2.15.1's streamed deltas and final aggregate, with finish and usage fields from Google Gen AI 2.34.0. The endpoint returns the final aggregate once, retains streamed text when the model fails, and does not treat `MAX_TOKENS` or an unconfirmed model stop as a complete report. Report guidance distinguishes Kubernetes available replicas from verified application traffic.

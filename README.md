@@ -13,6 +13,8 @@ See the [walkthrough](docs/walkthrough.md) for restricted Kubernetes access, loc
 
 Set `K8S_AGENT_BACKEND` in trusted application configuration. Unset or `kind` uses the existing restricted local KIND kubeconfig and loopback API. `in-cluster` requires the approved Pod identity, fixed internal HTTPS Service and rotating projected credentials. Invalid modes fail live diagnostics without fallback. See [in-cluster diagnostics](docs/in_cluster_diagnostics.md) for the projection contract, bounds, evidence provenance and operator acceptance.
 
+In-cluster serving requires [Google OIDC operator authentication](docs/operator_authentication.md). Configure it before startup.
+
 See the [hardened container guide](docs/container.md) for offline validation, image versioning and runtime mounts.
 
 ## Local evidence tools
@@ -138,7 +140,7 @@ Use Application Default Credentials (ADC). Leave `GOOGLE_API_KEY` unset because 
 
 Unset `K8S_AGENT_MEMORY` and restart every worker to disable memory. Selecting `in-memory` and restarting restores volatile storage. Neither action deletes remote data.
 
-Only a trusted ASGI host that authenticates and authorizes each request and supplies a Starlette authenticated user with a stable, unique, issuer-qualified identity can use this feature. The stock server supplies none. Never construct this identity from an unchecked header, request field or the shared local operator. The local operator still owns ordinary temporary diagnostic sessions. Protect the entire application and its session routes separately. Web/API accepts caller IDs and A2A can use anonymous conversation IDs. Neither has the standalone completion gate, so neither runner receives this store.
+The [Google OIDC operator gate](docs/operator_authentication.md) requires the `memory-operator` role for memory actions. The server derives identity from the verified issuer and subject. Trusted local KIND has no built-in authenticated principal. An authenticated ASGI host can supply one for local development. Never trust caller-selected identities. ADK Web/API and A2A have no access to this store and are disabled in secure mode.
 
 For `POST /investigate`, use one `X-Investigation-Memory` header per request.
 

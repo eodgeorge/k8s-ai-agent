@@ -7,6 +7,7 @@
 !src/k8s_investigator/agent.py
 !src/k8s_investigator/app_utils/a2a.py
 !src/k8s_investigator/app_utils/services.py
+!src/k8s_investigator/auth.py
 !src/k8s_investigator/evidence.py
 !src/k8s_investigator/fast_api_app.py
 !src/k8s_investigator/in_cluster.py

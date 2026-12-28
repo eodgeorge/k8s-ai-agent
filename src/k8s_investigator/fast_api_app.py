@@ -28,9 +28,25 @@ from google.adk.cli.fast_api import get_fast_api_app
 from google.adk.runners import Runner
 from google.genai import types
 from pydantic import BaseModel, Field
+from starlette.authentication import AuthCredentials
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from k8s_investigator.app_utils import services
 from k8s_investigator.app_utils.a2a import attach_a2a_routes
+from k8s_investigator.auth import (
+    AUTH_MODE_GOOGLE_OIDC,
+    AUTH_MODE_LOCAL_KIND,
+    AuthConfigError,
+    AuthenticationError,
+    AuthorizationError,
+    AuthSettings,
+    AuthUnavailableError,
+    GoogleOidcVerifier,
+    InvalidMemoryActionError,
+    authorize_memory_action,
+    load_auth_settings,
+    parse_memory_action,
+)
 
 load_dotenv()
 allow_origins = (
@@ -39,6 +55,193 @@ allow_origins = (
 otel_to_cloud = False
 
 AGENT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_DISABLED_DOC_PATHS = frozenset(
+    {"/openapi.json", "/docs", "/docs/oauth2-redirect", "/redoc"}
+)
+_NO_STORE_HEADERS = {"Cache-Control": "no-store"}
+
+
+def _secure_surface_at_import() -> bool:
+    """Disable non-API routes at import time when running in secure mode."""
+    return (
+        os.getenv("K8S_AGENT_AUTH_MODE") == AUTH_MODE_GOOGLE_OIDC
+        or os.getenv("K8S_AGENT_BACKEND") == "in-cluster"
+    )
+
+
+async def _send_json(
+    send: Send,
+    status_code: int,
+    payload: dict[str, Any],
+    *,
+    headers: dict[str, str] | None = None,
+) -> None:
+    response = JSONResponse(
+        status_code=status_code,
+        content=payload,
+        headers={**_NO_STORE_HEADERS, **(headers or {})},
+    )
+
+    async def _noop_receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    await response(
+        {"type": "http", "asgi": {"version": "3.0"}, "method": "GET", "headers": []},
+        _noop_receive,
+        send,
+    )
+
+
+def _exact_path(scope: Scope, expected: str) -> bool:
+    """Match decoded and raw ASGI paths strictly to prevent encoding bypasses."""
+    if scope.get("path") != expected:
+        return False
+    raw_path = scope.get("raw_path")
+    if isinstance(raw_path, bytes):
+        return raw_path.split(b"?", 1)[0] == expected.encode("ascii")
+    return True
+
+
+class OperatorAuthMiddleware:
+    """Enforce route allowlisting, Google OIDC auth, and role checks before routing."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    def _resolve_settings(self, fastapi_app: FastAPI) -> AuthSettings:
+        settings = getattr(fastapi_app.state, "auth_settings", None)
+        if not getattr(fastapi_app.state, "auth_ready", False) or settings is None:
+            raise AuthConfigError("Application not ready.")
+        if settings.mode == AUTH_MODE_LOCAL_KIND and (
+            _SECURE_AT_IMPORT or os.getenv("K8S_AGENT_BACKEND", "kind") != "kind"
+        ):
+            raise AuthConfigError("Authentication mode mismatch.")
+        return settings
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        scope_type = scope.get("type")
+        if scope_type == "lifespan":
+            await self.app(scope, receive, send)
+            return
+
+        fastapi_app: FastAPI = scope["app"]
+        if scope_type == "websocket":
+            try:
+                settings = self._resolve_settings(fastapi_app)
+            except AuthConfigError:
+                await send({"type": "websocket.close", "code": 1008})
+                return
+            if settings.mode == AUTH_MODE_GOOGLE_OIDC:
+                await send({"type": "websocket.close", "code": 1008})
+                return
+            await self.app(scope, receive, send)
+            return
+
+        if scope_type != "http":
+            await self.app(scope, receive, send)
+            return
+
+        method = scope.get("method", "")
+        if _exact_path(scope, "/healthz"):
+            if method != "GET":
+                await _send_json(
+                    send,
+                    405,
+                    {"detail": "Method not allowed."},
+                    headers={"Allow": "GET"},
+                )
+                return
+            await _send_json(send, 200, {"status": "ok"})
+            return
+
+        if _exact_path(scope, "/readyz"):
+            if method != "GET":
+                await _send_json(
+                    send,
+                    405,
+                    {"detail": "Method not allowed."},
+                    headers={"Allow": "GET"},
+                )
+                return
+            try:
+                self._resolve_settings(fastapi_app)
+            except AuthConfigError:
+                await _send_json(send, 503, {"status": "unavailable"})
+                return
+            if not getattr(fastapi_app.state, "auth_ready", False):
+                await _send_json(send, 503, {"status": "unavailable"})
+                return
+            await _send_json(send, 200, {"status": "ready"})
+            return
+
+        try:
+            settings = self._resolve_settings(fastapi_app)
+        except AuthConfigError:
+            logging.getLogger(__name__).error("Authentication configuration error.")
+            await _send_json(
+                send, 503, {"detail": "Authentication configuration unavailable."}
+            )
+            return
+
+        raw_headers = scope.get("headers", ())
+        if settings.mode == AUTH_MODE_LOCAL_KIND:
+            if _exact_path(scope, "/investigate") and method == "POST":
+                try:
+                    parse_memory_action(raw_headers)
+                except InvalidMemoryActionError:
+                    await _send_json(
+                        send, 400, {"detail": "Invalid memory action header."}
+                    )
+                    return
+            await self.app(scope, receive, send)
+            return
+
+        # Secure google-oidc mode: allow only POST /investigate.
+        if not _exact_path(scope, "/investigate"):
+            await _send_json(send, 404, {"detail": "Not found."})
+            return
+        if method != "POST":
+            await _send_json(
+                send, 405, {"detail": "Method not allowed."}, headers={"Allow": "POST"}
+            )
+            return
+
+        clean_scope = dict(scope)
+        clean_scope.pop("user", None)
+        clean_scope.pop("auth", None)
+        try:
+            verifier = fastapi_app.state.auth_verifier
+            if verifier is None:
+                raise AuthUnavailableError()
+            clean_scope["headers"] = [
+                (k, v) for k, v in raw_headers if k.lower() != b"authorization"
+            ]
+            principal = await verifier.authenticate(raw_headers)
+            action = parse_memory_action(raw_headers)
+            authorize_memory_action(principal, action)
+        except AuthUnavailableError:
+            await _send_json(
+                send, 503, {"detail": "Authentication service unavailable."}
+            )
+            return
+        except AuthenticationError:
+            await _send_json(
+                send,
+                401,
+                {"detail": "Authentication required."},
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+            return
+        except InvalidMemoryActionError:
+            await _send_json(send, 400, {"detail": "Invalid memory action header."})
+            return
+        except AuthorizationError:
+            await _send_json(send, 403, {"detail": "Forbidden."})
+            return
+
+        clean_scope["user"] = principal
+        clean_scope["auth"] = AuthCredentials(["authenticated", principal.role])
+        await self.app(clean_scope, receive, send)
 
 
 @contextlib.asynccontextmanager
@@ -46,40 +249,59 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     from k8s_investigator.agent import app as adk_app
     from k8s_investigator.agent import root_agent
 
+    app.state.auth_ready = False
+    settings = load_auth_settings()
+    if _SECURE_AT_IMPORT and settings.mode != AUTH_MODE_GOOGLE_OIDC:
+        raise AuthConfigError("Cannot downgrade secure startup.")
+    app.state.auth_settings = settings
+    app.state.auth_verifier = None
     runner = Runner(
         app=adk_app,
         session_service=services.get_session_service(),
         artifact_service=services.get_artifact_service(),
         auto_create_session=True,
     )
-    async with runner, contextlib.AsyncExitStack() as resources:
-        # Construct the private runner only on the first authorized comparison.
-        @functools.cache
-        def recall_runner() -> Runner:
-            from k8s_investigator.investigation_memory import create_recall_runner
+    try:
+        async with runner, contextlib.AsyncExitStack() as resources:
+            if settings.mode == AUTH_MODE_GOOGLE_OIDC:
+                verifier = GoogleOidcVerifier(settings)
+                resources.callback(verifier.close)
+                app.state.auth_verifier = verifier
 
-            private = create_recall_runner()
-            resources.push_async_callback(private.close)
-            return private
+            # Construct the private runner only on the first authorized comparison.
+            @functools.cache
+            def recall_runner() -> Runner:
+                from k8s_investigator.investigation_memory import create_recall_runner
 
-        app.state.get_recall_runner = recall_runner
-        app.state.runner = runner
-        app.state.agent_app_name = adk_app.name
-        await attach_a2a_routes(
-            app,
-            agent=root_agent,
-            runner=runner,
-            task_store=InMemoryTaskStore(),
-            rpc_path=f"/a2a/{adk_app.name}",
-        )
-        yield
+                private = create_recall_runner()
+                resources.push_async_callback(private.close)
+                return private
+
+            app.state.get_recall_runner = recall_runner
+            app.state.runner = runner
+            app.state.agent_app_name = adk_app.name
+            if settings.mode == AUTH_MODE_LOCAL_KIND:
+                await attach_a2a_routes(
+                    app,
+                    agent=root_agent,
+                    runner=runner,
+                    task_store=InMemoryTaskStore(),
+                    rpc_path=f"/a2a/{adk_app.name}",
+                )
+            app.state.auth_ready = True
+            yield
+    finally:
+        app.state.auth_ready = False
+        app.state.auth_verifier = None
+        app.state.auth_settings = None
 
 
+_SECURE_AT_IMPORT = _secure_surface_at_import()
 app: FastAPI = get_fast_api_app(
     agents_dir=AGENT_DIR,
-    web=True,
+    web=not _SECURE_AT_IMPORT,
     artifact_service_uri=services.ARTIFACT_SERVICE_URI,
-    allow_origins=allow_origins,
+    allow_origins=None if _SECURE_AT_IMPORT else allow_origins,
     session_service_uri=services.SESSION_SERVICE_URI,
     trace_to_cloud=False,
     otel_to_cloud=otel_to_cloud,
@@ -87,6 +309,15 @@ app: FastAPI = get_fast_api_app(
 )
 app.title = "k8s-ai-agent"
 app.description = "API for interacting with the Agent k8s-ai-agent"
+if _SECURE_AT_IMPORT:
+    app.openapi_url = None
+    app.docs_url = None
+    app.redoc_url = None
+    app.router.routes = [
+        route
+        for route in app.router.routes
+        if getattr(route, "path", None) not in _DISABLED_DOC_PATHS
+    ]
 
 
 class InvestigationRequest(BaseModel):
@@ -171,6 +402,17 @@ async def investigate(payload: InvestigationRequest, request: Request) -> JSONRe
     run = InvestigationRun(limit=model_call_limit())
     user_id = "local-operator"
     comparison = False
+    if request.app.state.auth_settings.mode == AUTH_MODE_GOOGLE_OIDC:
+        from k8s_investigator.investigation_memory import memory_user
+
+        principal = memory_user(request)
+        if not principal:
+            return JSONResponse(
+                status_code=401,
+                content={"detail": "Authentication required."},
+                headers={**_NO_STORE_HEADERS, "WWW-Authenticate": "Bearer"},
+            )
+        user_id = principal
     if (
         services.memory_enabled()
         and request.headers.get("X-Investigation-Memory") == "agent"
@@ -304,7 +546,11 @@ async def investigate(payload: InvestigationRequest, request: Request) -> JSONRe
                 "failure_reason": failure,
             },
         },
+        headers=_NO_STORE_HEADERS,
     )
+
+
+app.add_middleware(OperatorAuthMiddleware)
 
 
 # Main execution

@@ -71,7 +71,7 @@ and network controls before allowing traffic.
   Absolute paths, traversal, symlinks and binary inputs are rejected. Reads
   remain bounded and screened. Prefer STDIO. The optional authenticated
   Streamable HTTP worker requires separate startup on loopback only.
-- Set `K8S_AGENT_BACKEND=in-cluster` and use the exact
+- Configure [Google operator authentication](operator_authentication.md) before startup. Set `K8S_AGENT_BACKEND=in-cluster` and use the exact
   [projected volume](in_cluster_diagnostics.md) at `/var/run/ai-proj-k8s/api`.
   Mount the directory read-only without `subPath`. Project `token` for 1800
   seconds and the namespace CA as `ca.crt` with `defaultMode: 0440`.
