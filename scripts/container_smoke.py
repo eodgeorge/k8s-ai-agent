@@ -145,24 +145,58 @@ def check_server(version: str) -> None:
     ) as client:
         for _ in range(60):
             try:
-                response = client.get("/openapi.json")
+                health = client.get("/healthz")
                 break
             except httpx2.TransportError:
                 time.sleep(1)
         else:
             raise RuntimeError("Container startup timed out")
-        paths = response.raise_for_status().json()["paths"]
-        assert "post" in paths["/investigate"] and "post" in paths["/run_sse"]
-        assert "k8s_investigator" in client.get("/list-apps").raise_for_status().json()
-        card = (
-            client.get("/a2a/k8s_investigator/.well-known/agent-card.json")
-            .raise_for_status()
-            .json()
+        assert health.status_code == 200 and health.json() == {"status": "ok"}
+        if sys.argv[1] == "local":
+            response = client.get("/openapi.json")
+            paths = response.raise_for_status().json()["paths"]
+            assert "post" in paths["/investigate"] and "post" in paths["/run_sse"]
+            assert (
+                "k8s_investigator" in client.get("/list-apps").raise_for_status().json()
+            )
+            card = (
+                client.get("/a2a/k8s_investigator/.well-known/agent-card.json")
+                .raise_for_status()
+                .json()
+            )
+            assert card["version"] == version == os.environ["AGENT_VERSION"]
+            assert client.get("/dev-ui/", follow_redirects=True).status_code == 200
+            print("Local KIND FastAPI, ADK UI, discovery and A2A version passed")
+            return
+        ready = client.get("/readyz")
+        assert ready.status_code == 200 and ready.json() == {"status": "ready"}
+        unauth = client.post("/investigate", json={"request": "Investigate"})
+        assert unauth.status_code == 401
+        assert unauth.headers.get("www-authenticate") == "Bearer"
+        spoofed = client.post(
+            "/investigate",
+            json={"request": "Investigate", "user_id": "admin"},
+            headers={"X-Forwarded-User": "admin"},
         )
-        assert card["version"] == version == os.environ["AGENT_VERSION"]
-        assert client.get("/dev-ui/", follow_redirects=True).status_code == 200
+        assert spoofed.status_code == 401
+        assert client.get("/investigate").status_code == 405
+        for disabled in (
+            "/openapi.json",
+            "/docs",
+            "/redoc",
+            "/list-apps",
+            "/dev-ui/",
+            "/a2a/k8s_investigator/.well-known/agent-card.json",
+        ):
+            assert client.get(disabled).status_code == 404, disabled
+        assert client.post("/run_sse", json={}).status_code == 404
+        assert (
+            client.post("/apps/k8s_investigator/users/u/sessions", json={}).status_code
+            == 404
+        )
+        assert os.environ["AGENT_VERSION"] == version
     print(
-        "PID 1, runtime restrictions, FastAPI, ADK UI, discovery and A2A version passed"
+        "PID 1, runtime restrictions, secure Google OIDC surface and route isolation passed"
     )
 
 
@@ -284,6 +318,8 @@ if __name__ == "__main__":
         seed(sys.argv[2])
     elif mode == "inventory":
         inventory()
+    elif mode == "local":
+        check_server(sys.argv[2])
     elif mode == "runtime":
         check_server(sys.argv[2])
         asyncio.run(check_mcp())

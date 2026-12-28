@@ -60,6 +60,8 @@ The existing locked `aiohttp` client provides streamed chunks, explicit TLS cont
 
 ## Controlled acceptance after deployment review
 
+Serving requires [Google OIDC and the authenticated operator client](operator_authentication.md). Direct collector tests remain independent of human authentication.
+
 1. Reconfirm the [isolated GKE context, annotation and effective RBAC](../deployment/README.md#operator-only-admission-and-apply). Verify the API Service address and issuer policy separately. Stop on unexpected access.
 2. In a separately authorized temporary workload, use the reviewed image, projected volume and runtime identity. Leave memory disabled. Invoke the direct collector without Gemini. Inspect only the result status, context, verified identity, namespace, counts and sanitized error categories. Never print the token, CA, headers or raw responses.
 3. Repeat after kubelet rotation in the same process. Verify the self-review and that audit records show only the approved reads. Check healthy and approved failing workload cases, current and previous logs, Pod event correlation and ownership. Verify timeout, missing projection and wrong identity rejection in isolated test conditions.

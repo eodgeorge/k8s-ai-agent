@@ -31,8 +31,8 @@ probe="$work/probe"
 package=src/k8s_investigator
 mkdir -p "$probe/$package/app_utils"
 cp "$context/.dockerignore" "$probe/"
-{ printf '%s\n' Dockerfile pyproject.toml uv.lock; git ls-files "$package/*.py"; } |
-    sort > "$work/expected"
+{ printf '%s\n' Dockerfile pyproject.toml uv.lock; find "$context/$package" -name '*.py' -printf '%P\n' | sed "s|^|$package/|"; } |
+    sort -u > "$work/expected"
 while read -r file; do touch "$probe/$file"; done < "$work/expected"
 for path in "" "$package/" "$package/app_utils/"; do
     for name in .env .env.local gha-creds-test.json kubeconfig key.pem adc.json \
@@ -58,6 +58,12 @@ security=(--platform linux/amd64 --network none --read-only --cap-drop ALL
 api=(-e KUBERNETES_SERVICE_HOST=10.90.1.1 -e KUBERNETES_SERVICE_PORT_HTTPS=443)
 docker run --rm -i "${security[@]}" "${api[@]}" "$image" "$python" -I - inventory < "$harness"
 
+# Verify in-cluster mode fails closed without explicit Google OIDC configuration.
+if docker run --rm "${security[@]}" "${api[@]}" -e K8S_AGENT_BACKEND=in-cluster "$image"; then
+    echo "Expected in-cluster startup without auth config to fail closed" >&2
+    exit 1
+fi
+
 evidence=$(docker volume create)
 projection=$(docker volume create)
 logs="type=volume,src=$evidence,dst=/code/evidence,volume-nocopy"
@@ -68,7 +74,16 @@ seed_projection() {
         "$image" "$python" -I - seed "$1" < "$harness"
 }
 seed_projection 1
-container=$(docker run -d "${security[@]}" "${api[@]}" -e K8S_AGENT_BACKEND=in-cluster \
+container=$(docker run -d "${security[@]}" "$image")
+docker exec -i "$container" "$python" -I - local "$version" < "$harness"
+docker rm -f "$container" >/dev/null
+container=""
+secure_auth=(
+    -e K8S_AGENT_AUTH_MODE=google-oidc
+    -e K8S_AGENT_OIDC_AUDIENCE=fixture-client.apps.googleusercontent.com
+    -e 'K8S_AGENT_OPERATOR_POLICY={"https://accounts.google.com|100000000000000000001":"investigator"}'
+)
+container=$(docker run -d "${security[@]}" "${api[@]}" -e K8S_AGENT_BACKEND=in-cluster "${secure_auth[@]}" \
     --mount "$logs,readonly" --mount "$credentials,readonly" "$image")
 docker exec -i "$container" "$python" -I - runtime "$version" < "$harness"
 

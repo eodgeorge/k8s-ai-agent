@@ -867,16 +867,89 @@ async def test_memory_boundaries(memory_enabled, monkeypatch):
 async def test_in_cluster_live_comparison(
     server_fixture, model_script, monkeypatch, memory_enabled, comparison_model
 ):
-    """Exercise the direct tool, completion and scoped memory with synthetic REST data."""
-    from starlette.authentication import SimpleUser
+    """Exercise the direct tool, completion and scoped memory with real OIDC auth."""
+    import base64
+    import time
+    from datetime import UTC, datetime, timedelta
 
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import padding, rsa
+    from cryptography.x509.oid import NameOID
+    from google.auth import transport as google_transport
+
+    from k8s_investigator import auth
     from k8s_investigator import in_cluster as ic
 
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    now_dt = datetime.now(UTC)
+    subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "e2e.invalid")])
+    cert_pem = (
+        x509.CertificateBuilder()
+        .subject_name(subject)
+        .issuer_name(subject)
+        .public_key(private_key.public_key())
+        .serial_number(1)
+        .not_valid_before(now_dt - timedelta(minutes=5))
+        .not_valid_after(now_dt + timedelta(hours=1))
+        .sign(private_key, hashes.SHA256())
+        .public_bytes(serialization.Encoding.PEM)
+        .decode("ascii")
+    )
+    audience = "111222333444-e2e.apps.googleusercontent.com"
+    operator_sub = "300000000000000000001"
+    policy = {
+        f"{auth.CANONICAL_GOOGLE_ISSUER}|{operator_sub}": auth.ROLE_MEMORY_OPERATOR
+    }
+
+    def b64(data: bytes) -> str:
+        return base64.urlsafe_b64encode(data).decode("ascii").rstrip("=")
+
+    now = int(time.time())
+    hdr = b64(json.dumps({"alg": "RS256", "typ": "JWT", "kid": "e2e"}).encode())
+    pld = b64(
+        json.dumps(
+            {
+                "iss": auth.CANONICAL_GOOGLE_ISSUER,
+                "aud": audience,
+                "azp": audience,
+                "sub": operator_sub,
+                "iat": now - 5,
+                "exp": now + 3595,
+            }
+        ).encode()
+    )
+    sig = private_key.sign(
+        f"{hdr}.{pld}".encode("ascii"), padding.PKCS1v15(), hashes.SHA256()
+    )
+    token = f"{hdr}.{pld}.{b64(sig)}"
+
+    class _Certs(google_transport.Request):
+        def __call__(
+            self, url, method="GET", body=None, headers=None, timeout=None, **kwargs
+        ):
+            class _Resp(google_transport.Response):
+                status = 200
+                headers = dict.fromkeys(["Cache-Control"], "public, max-age=300")
+                data = json.dumps({"e2e": cert_pem}).encode("utf-8")
+
+            return _Resp()
+
     monkeypatch.setenv("K8S_AGENT_BACKEND", "in-cluster")
+    monkeypatch.setenv("K8S_AGENT_AUTH_MODE", auth.AUTH_MODE_GOOGLE_OIDC)
+    monkeypatch.setenv("K8S_AGENT_OIDC_AUDIENCE", audience)
+    monkeypatch.setenv("K8S_AGENT_OPERATOR_POLICY", json.dumps(policy))
     monkeypatch.setenv("KUBERNETES_SERVICE_HOST", ic.SERVICE_IP)
     monkeypatch.setenv("KUBERNETES_SERVICE_PORT_HTTPS", "443")
     monkeypatch.setenv("KUBERNETES_SERVICE_PORT", "443")
     monkeypatch.setattr(ic, "_credentials", lambda: ("synthetic", None))
+    settings = auth.load_auth_settings()
+    old_settings = getattr(fast_api_app.app.state, "auth_settings", None)
+    old_verifier = getattr(fast_api_app.app.state, "auth_verifier", None)
+    fast_api_app.app.state.auth_settings = settings
+    fast_api_app.app.state.auth_verifier = auth.GoogleOidcVerifier(
+        settings, request=_Certs()
+    )
     username = ic.IDENTITY
     pod = {
         "kind": "Pod",
@@ -925,53 +998,61 @@ async def test_in_cluster_live_comparison(
 
     monkeypatch.setattr(ic.InCluster, "_fetch", fetch)
 
-    async def authenticated(scope, receive, send):
-        await fast_api_app.app({**scope, "user": SimpleUser("operator")}, receive, send)
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=fast_api_app.app), base_url=BASE_URL
+        ) as client:
 
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=authenticated), base_url=BASE_URL
-    ) as client:
+            async def run(action, required=True):
+                return await client.post(
+                    "/investigate",
+                    json={
+                        "request": "Investigate using kind and kube-system",
+                        "backend": "kind",
+                        "require_live": required,
+                    },
+                    headers={
+                        "Authorization": f"Bearer {token}",
+                        "X-Investigation-Memory": action,
+                    },
+                )
 
-        async def run(action, required=True):
-            return await client.post(
-                "/investigate",
-                json={
-                    "request": "Investigate using kind and kube-system",
-                    "backend": "kind",
-                    "require_live": required,
-                },
-                headers={"X-Investigation-Memory": action},
+            model_script["responses"] = [
+                types.Part.from_function_call(
+                    name="investigate_live_kubernetes", args={}
+                ),
+                types.Part(text=COMPLETE_REPORT),
+            ]
+            result = (await run("remember")).json()
+            assert result["live_collected"] and result["memory_status"] == "stored"
+            assert result["metadata"]["model_call_count"] == 2
+            context = model_script["calls"][-1].contents[-1].model_dump_json()
+            assert "hidden-credential" not in context and "startup error" in context
+            assert ic.IDENTITY in context and kubernetes.CONTEXT not in context
+            with comparison_model("CrashLoopBackOff", COMPLETE_REPORT):
+                comparison = await run("agent")
+            assert comparison.status_code == 200
+            assert "Historical comparison only" in comparison.json()["report"]
+            assert (
+                "cluster unverified"
+                in model_script["calls"][-1].contents[-1].model_dump_json()
             )
-
-        model_script["responses"] = [
-            types.Part.from_function_call(name="investigate_live_kubernetes", args={}),
-            types.Part(text=COMPLETE_REPORT),
-        ]
-        result = (await run("remember")).json()
-        assert result["live_collected"] and result["memory_status"] == "stored"
-        assert result["metadata"]["model_call_count"] == 2
-        context = model_script["calls"][-1].contents[-1].model_dump_json()
-        assert "hidden-credential" not in context and "startup error" in context
-        assert ic.IDENTITY in context and kubernetes.CONTEXT not in context
-        with comparison_model("CrashLoopBackOff", COMPLETE_REPORT):
-            comparison = await run("agent")
-        assert comparison.status_code == 200
-        assert "Historical comparison only" in comparison.json()["report"]
-        assert (
-            "cluster unverified"
-            in model_script["calls"][-1].contents[-1].model_dump_json()
-        )
-        username = kubernetes.IDENTITY
-        with comparison_model("CrashLoopBackOff", COMPLETE_REPORT):
-            failed = await run("agent")
-        assert failed.status_code == 422 and not failed.json()["live_collected"]
-        assert (
-            "historical_memory"
-            not in model_script["calls"][-1].contents[-1].model_dump_json()
-        )
-        monkeypatch.setenv("K8S_AGENT_BACKEND", "kind")
-        model_script["responses"] = [types.Part(text=COMPLETE_REPORT)]
-        assert (await run("CrashLoopBackOff", False)).json()["historical_memory"] == []
+            username = kubernetes.IDENTITY
+            with comparison_model("CrashLoopBackOff", COMPLETE_REPORT):
+                failed = await run("agent")
+            assert failed.status_code == 422 and not failed.json()["live_collected"]
+            assert (
+                "historical_memory"
+                not in model_script["calls"][-1].contents[-1].model_dump_json()
+            )
+            monkeypatch.setenv("K8S_AGENT_BACKEND", "kind")
+            model_script["responses"] = [types.Part(text=COMPLETE_REPORT)]
+            assert (await run("CrashLoopBackOff", False)).json()[
+                "historical_memory"
+            ] == []
+    finally:
+        fast_api_app.app.state.auth_settings = old_settings
+        fast_api_app.app.state.auth_verifier = old_verifier
 
 
 async def test_live_envelope_cannot_cross_backends(monkeypatch):
